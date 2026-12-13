@@ -15,6 +15,7 @@
 #import <objc/runtime.h>
 #import <mach-o/dyld.h>
 #import <unistd.h>
+#import <zlib.h>
 
 #pragma mark - 日志
 
@@ -81,12 +82,19 @@ static void LRC(NSString *fmt, ...)
 static NSMutableArray<NSNumber *> *gTimes = nil;   // 行起始时间
 static NSMutableArray<NSString *> *gTexts = nil;   // 行文本
 static NSMutableArray<NSNumber *> *gKinds = nil;   // 行类型：0 歌词 / 1 制作名单
+static NSMutableArray<NSString *> *gTrans = nil;    // 行中文翻译（与 gTexts 对齐，缺译留空）
 static NSString *gLyricSource = @"none";
 static NSString *gFetchNote = nil;   // 最近一次取词失败原因
 
 static NSString *LRCCachePath(NSString *, NSString *);
 static void LRCRemoveCacheFile(NSString *, NSString *);
 static NSString *LRCBareTitle(NSString *);
+static BOOL LRCShouldKeepExisting(NSDictionary *);
+static BOOL LRCIsExplicitSource(void);
+static void LRCTryParsePlain(NSString *body);
+static BOOL LRCIsLyricURL(NSString *u);
+static NSString *LRCOriginBase(NSString *s);
+static void LRCQSExec(NSMutableURLRequest *, void(^)(NSData *, NSInteger, NSString *));
 static volatile int gFetching;
 static NSString *gFetchKey;
 static int gFetchCount;
@@ -144,7 +152,7 @@ static NSString *gLastBodyHash = nil;  // 同一正文去重，避免双钩子�
 
 static IMP gOrigSetNowPlaying = NULL;
 static int gHookOK = 0;
-static NSString *const kSetVer = @"v1.51";
+static NSString *const kSetVer = @"v1.76";
 static NSString *const kEntryName = @"歌词显示";          // 入口按钮沿用原文字
 static NSString *const kProductName = @"Coda播放器歌词增强"; // 成品名称（文件名 / 关于页）
 static const CGFloat kEntryFontSize = 17.0;   // 与导航栏「完成」同款系统 semibold
@@ -156,7 +164,11 @@ static NSTimeInterval gElapsedAt = 0;
 static unsigned long long gTrackID = 0;
 static NSTimeInterval gTrackSeenAt = 0;     // 本次换歌时间，用来给 App 自己的歌词留几秒窗口
 static volatile int gParsingOwn = 0;        // 1 = 正在解析我们自己取的词
-static NSString *gOwnTag = nil;             // 自己取词时的来源名（netease/qq/lrclib/cache）
+static volatile int gWinnerOwn = 0;         // 当前内存 winner 是否来自插件自取（0 = 被动拦截宿主词）
+static NSString *gOwnTag = nil;             // 自己取词时的来源名（netease/qq/qq/kugou/qishui/bodian/cache）
+static NSString *gPassiveSource = nil;      // 被动拦截正文按 URL/信封推断出的上游来源（netease/qq/kugou/...）
+static NSString *gLastReqURL = nil;         // 最近一次网络请求 URL，供纯 JSON 回调反查来源
+static NSString *gPrefSource = nil;         // 本次显式选择的歌词来源（nil/auto = 自动优选）
 static NSString *gRealTitle = nil;
 static NSString *gRealArtist = nil;
 static NSString *gLastShown = nil;
@@ -164,6 +176,8 @@ static NSInteger gLastActive = -1;
 
 static int gTrackGen = 0;      // 每次“确认换歌”+1，异步结果回来自检用
 static int gFetchGen = 0;      // 发起取词时的代号
+static int gExplicitFallbackGen = -1;  // 显式来源已尝试且未出词、已回退优选其他源的代次
+static int gManualSwitchGen = -1;      // 播放中手动切源所在代次：该代次内不回退其他源
 
 // ---- v1.44 换歌去抖动 + 提交归属闸门 ----
 // 快速连切时 App 的 nowPlayingInfo 会被多条写入路径乱序回写（实测 1 秒内标题反复横跳），
@@ -187,6 +201,9 @@ static NSArray<NSNumber *> *LRCVersionParts(NSString *v);
 static NSString *LRCFirstTagName(NSData *d);
 static BOOL LRCVersionGreaterThan(NSArray *a, NSArray *b);
 
+static void LRCForceRepushNow(void);
+static void LRCTick(void);
+
 static void LRCResetLyrics(void)
 {
     gFetchNote = nil;
@@ -194,8 +211,19 @@ static void LRCResetLyrics(void)
         gTimes = [NSMutableArray array];
         gTexts = [NSMutableArray array];
         gKinds = [NSMutableArray array];
+        gTrans = [NSMutableArray array];
     }
+    // 内存词清空时一并作废 winner 身份、兜底标记与来源标签：
+    // 否则上一曲残留的 gWinnerOwn=1 会在新源提交时走「保留」分支，把刚重置成 none 的来源名漏出来。
+    gWinnerOwn = 0;
+    gNativeFallback = 0;
+    gOwnTag = nil;
+    gParsingOwn = 0;
+    gPassiveSource = nil;
     gLyricSource = @"none";
+    // 最近请求 URL 与去重正文哈希随曲目一并作废，避免上一曲端点/正文泄漏到新曲归属
+    gLastReqURL = nil;
+    gLastBodyHash = nil;
 }
 
 /// 切换「Coda 原生 / 插件歌词源」时调用：清空另一来源留在内存里的歌词与抓取状态，
@@ -208,12 +236,47 @@ static void LRCResetForSourceSwitch(void)
     gFetchCount = 0;
     gFetchAt = 0;
     gParsingOwn = 0;
+    gWinnerOwn = 0;
     gOwnTag = nil;
     gNativeFallback = 0;
     gLastActive = -2;
     // 作废切换前在途的异步取词：旧结果回来时 gFetchGen != gTrackGen 会自弃，避免晚到邻歌覆盖新词
     gTrackGen++;
     LRCRemoveCacheFile(gRealTitle, gRealArtist);
+}
+
+/// 快照当前内存歌词（主动取词重置前用）。新源解析失败时回滚，避免把已有好词清空成空词。
+static NSArray<NSArray *> *LRCSnapshotLyrics(void)
+{
+    NSArray<NSNumber *> *ts; NSArray<NSString *> *tx; NSArray<NSNumber *> *kd;
+    NSArray<NSString *> *tr;
+    @synchronized ([NSNull null]) {
+        ts = [gTimes copy]; tx = [gTexts copy]; kd = [gKinds copy];
+        tr = [gTrans copy];
+    }
+    if (ts.count < 2) return nil;
+    NSMutableArray *snap = [NSMutableArray array];
+    for (NSUInteger i = 0; i < ts.count; i++) {
+        [snap addObject:@[ts[i], tx[i], kd[i], i < tr.count ? tr[i] : @""]];
+    }
+    return snap;
+}
+
+/// 回滚 LRCSnapshotLyrics 拍下的旧歌词（新源解析失败时恢复）
+static void LRCRestoreSnapshot(NSArray<NSArray *> *snap)
+{
+    if (!snap) return;
+    NSMutableArray<NSNumber *> *ts = [NSMutableArray array];
+    NSMutableArray<NSString *> *tx = [NSMutableArray array];
+    NSMutableArray<NSNumber *> *kd = [NSMutableArray array];
+    NSMutableArray<NSString *> *tr = [NSMutableArray array];
+    for (NSArray *m in snap) {
+        [ts addObject:m[0]]; [tx addObject:m[1]]; [kd addObject:m[2]];
+        [tr addObject:m[3]];
+    }
+    @synchronized ([NSNull null]) {
+        gTimes = ts; gTexts = tx; gKinds = kd; gTrans = tr;
+    }
 }
 
 #pragma mark - 时间/文本工具
@@ -242,6 +305,19 @@ static NSString *LRCStripTags(NSString *s)
         if (c == '<') { inTag = YES; continue; }
         if (c == '>') { inTag = NO; continue; }
         if (!inTag) [out appendFormat:@"%C", c];
+    }
+    // 逐字词括号偏移标签：QQ/QRC 为 (start,len,channel) 三字段，部分源是 (start,len) 两字段；
+    // 旧正则只认三字段，两字段的 (22262,217) 会残留成乱码，这里两/三字段一并剥除。
+    static NSRegularExpression *parenRe = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        parenRe = [NSRegularExpression regularExpressionWithPattern:
+                   @"\\(\\d{1,7},\\d{1,7}(?:,-?\\d{1,3})?\\)" options:0 error:NULL];
+    });
+    if (parenRe) {
+        NSString *stripped = [parenRe stringByReplacingMatchesInString:out options:0
+                                                                range:NSMakeRange(0, out.length) withTemplate:@""];
+        out = [stripped mutableCopy];
     }
     [out replaceOccurrencesOfString:@"&amp;" withString:@"&" options:0 range:NSMakeRange(0, out.length)];
     [out replaceOccurrencesOfString:@"&lt;" withString:@"<" options:0 range:NSMakeRange(0, out.length)];
@@ -408,11 +484,26 @@ static void LRCCommit(NSArray<NSArray *> *pairs, NSString *source)
     NSArray<NSNumber *> *oldTs;
     NSArray<NSString *> *oldTx;
     NSArray<NSNumber *> *oldKd;
+    NSArray<NSString *> *oldTr;
     @synchronized ([NSNull null]) {
         oldTs = [gTimes copy]; oldTx = [gTexts copy]; oldKd = [gKinds copy];
+        oldTr = [gTrans copy];
     }
 
-    NSMutableArray *merged = [NSMutableArray array];   // @[时间, 文本, 类型]
+    // 旧翻译按时间建表：本次解析没带翻译时，沿用上一套里同时间行的，
+    // 避免宿主 App 重复回推正文（不带翻译字段）把已对齐的翻译冲掉
+    NSMutableDictionary<NSNumber *, NSString *> *oldTrMap = [NSMutableDictionary dictionary];
+    for (NSUInteger i = 0; i < oldTs.count; i++) {
+        oldTrMap[oldTs[i]] = (i < oldTr.count) ? oldTr[i] : @"";
+    }
+    NSString * (^oldAux)(NSDictionary *, double) = ^(NSDictionary *m, double t) {
+        for (NSNumber *k in m) {
+            if (fabs(k.doubleValue - t) <= 0.05) { id v = m[k]; return v ? (NSString *)v : @""; }
+        }
+        return @"";
+    };
+
+    NSMutableArray *merged = [NSMutableArray array];   // @[时间, 文本, 类型, 翻译]
     int dropped = 0;
     for (NSArray *p in pairs) {
         double t = [p[0] doubleValue];
@@ -421,16 +512,21 @@ static void LRCCommit(NSArray<NSArray *> *pairs, NSString *source)
         if (LRCIsJunkLine(x)) { dropped++; continue; }
         if (gDuration > 5 && t > gDuration + 25) { dropped++; continue; }
         BOOL credit = LRCIsCreditLine(x);
-        [merged addObject:@[@(t), x, @(credit ? 1 : 0)]];
+        NSString *tr = (p.count > 3 && [p[3] isKindOfClass:[NSString class]] &&
+                        [(NSString *)p[3] length]) ? LRCCleanText(p[3]) : oldAux(oldTrMap, t);
+        [merged addObject:@[@(t), x, @(credit ? 1 : 0), tr ?: @""]];
     }
-    // 并入快照里未被本次解析器覆盖的行（保留原有名单标记）
+    // 并入快照里未被本次解析器覆盖的行（保留原有名单标记与翻译）
     for (NSUInteger i = 0; i < oldTx.count; i++) {
         double ot = [oldTs[i] doubleValue];
         BOOL covered = NO;
         for (NSArray *m in merged) {
             if (fabs([m[0] doubleValue] - ot) <= 0.05) { covered = YES; break; }
         }
-        if (!covered) [merged addObject:@[oldTs[i], oldTx[i], oldKd[i]]];
+        if (!covered) {
+            NSString *otr = (i < oldTr.count) ? oldTr[i] : @"";
+            [merged addObject:@[oldTs[i], oldTx[i], oldKd[i], otr ?: @""]];
+        }
     }
 
     NSArray *sorted = [merged sortedArrayUsingComparator:^NSComparisonResult(NSArray *a, NSArray *b) {
@@ -439,19 +535,23 @@ static void LRCCommit(NSArray<NSArray *> *pairs, NSString *source)
     NSMutableArray<NSNumber *> *ts = [NSMutableArray array];
     NSMutableArray<NSString *> *tx = [NSMutableArray array];
     NSMutableArray<NSNumber *> *kd = [NSMutableArray array];
+    NSMutableArray<NSString *> *tr = [NSMutableArray array];
     double last = -1;
     int credits = 0;
     for (NSArray *m in sorted) {
         double t = [m[0] doubleValue];
         NSString *x = m[1];
         NSNumber *kind = m[2];
+        NSString *mtr = (m.count > 3 && [m[3] isKindOfClass:[NSString class]]) ? m[3] : @"";
         if (t <= last + 0.001 && tx.count) {
-            tx[tx.count - 1] = x; kd[kd.count - 1] = kind; continue;
+            tx[tx.count - 1] = x; kd[kd.count - 1] = kind;
+            tr[tr.count - 1] = mtr ?: @""; continue;
         }
         last = t;
         [ts addObject:@(t)];
         [tx addObject:x];
         [kd addObject:kind];
+        [tr addObject:mtr ?: @""];
         if (kind.integerValue == 1) credits++;
     }
     if (tx.count < 2) return;
@@ -483,19 +583,61 @@ static void LRCCommit(NSArray<NSArray *> *pairs, NSString *source)
     if (chained) LRC(@"名单块连锁补标 %d 行", chained);
 
     @synchronized ([NSNull null]) {
-        gTimes = ts; gTexts = tx; gKinds = kd;
+        gTimes = ts; gTexts = tx; gKinds = kd; gTrans = tr;
     }
     gTextsOwnerID = gTrackID;   // v1.44：记录这套词归属哪一首，watchdog 用来判串词
     NSString *src = source;
     if (gParsingOwn && gOwnTag.length && ![source hasPrefix:gOwnTag])
         src = [NSString stringWithFormat:@"%@/%@", gOwnTag, source];
-    if (!gParsingOwn) gNativeFallback = 0;  // 被动拦截到宿主词：取消兜底标记，来源名回到 Coda原生
-    gLyricSource = src;
+    else if (!gParsingOwn && gPassiveSource.length && ![source hasPrefix:gPassiveSource])
+        src = [NSString stringWithFormat:@"%@/%@", gPassiveSource, source];
+    if (gWinnerOwn) {
+        // 已有插件 winner：锁定正文与来源，后到结果（被动/其他源）只并入未覆盖行与缺失翻译，
+        // 不替换 winner 身份、来源名与兜底标记。
+    } else if (gParsingOwn) {
+        gWinnerOwn = 1;
+        gLyricSource = src;
+    } else {
+        gNativeFallback = 0;
+        gWinnerOwn = 0;
+        // 格式标签/裸正文（lrc/json/plain…）不覆盖已经识别出的真实来源，防止后到的无关正文
+        // 把状态行来源降级成「应用内歌词」；仅当现有来源同样不可识别时才采用新标签。
+        BOOL srcKnown = LRCOriginBase(src) != nil || [src containsString:@"cache"];
+        BOOL oldKnown = LRCOriginBase(gLyricSource) != nil || [gLyricSource containsString:@"cache"];
+        if (srcKnown || !oldKnown) gLyricSource = src;
+    }
+    gPassiveSource = nil;
     LRC(@"lyrics committed source=%@ lines=%lu credits=%d dropped=%d",
         gLyricSource, (unsigned long)tx.count, credits, dropped);
 }
 
 #pragma mark - 解析
+
+/// 拆分 TTML 同一 <p> 内的 span：原文 / x-translation 翻译；其余标签忽略
+static NSArray<NSString *> *LRCTTMLSplit(NSString *inner)
+{
+    NSMutableString *orig = [NSMutableString string], *tr = [NSMutableString string];
+    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:
+        @"<span\\b([^>]*)>(.*?)</span>" options:NSRegularExpressionDotMatchesLineSeparators error:NULL];
+    NSRegularExpression *roleRe = [NSRegularExpression regularExpressionWithPattern:
+        @"ttm:role=\"([^\"]+)\"" options:0 error:NULL];
+    if (!re || !roleRe) {
+        return @[LRCCleanText(LRCStripTags(inner)), @""];
+    }
+    NSArray *ms = [re matchesInString:inner options:0 range:NSMakeRange(0, inner.length)];
+    for (NSTextCheckingResult *m in ms) {
+        NSString *attrs = [inner substringWithRange:[m rangeAtIndex:1]];
+        NSString *body = [inner substringWithRange:[m rangeAtIndex:2]];
+        NSString *txt = LRCCleanText(LRCStripTags(body));
+        if (txt.length == 0) continue;
+        NSTextCheckingResult *rm = [roleRe firstMatchInString:attrs options:0 range:NSMakeRange(0, attrs.length)];
+        NSString *role = rm ? [attrs substringWithRange:[rm rangeAtIndex:1]] : nil;
+        if ([role isEqualToString:@"x-translation"]) [tr appendString:txt];
+        else if (!role) [orig appendString:txt];
+    }
+    if (!ms.count) [orig appendString:LRCCleanText(LRCStripTags(inner))];
+    return @[orig, tr];
+}
 
 static void LRCTryParseTTML(NSString *body)
 {
@@ -514,9 +656,9 @@ static void LRCTryParseTTML(NSString *body)
                                                          range:NSMakeRange(0, attrs.length)];
         if (!bm) continue;
         double t = LRCParseTime([attrs substringWithRange:[bm rangeAtIndex:1]]);
-        NSString *txt = LRCStripTags(inner);
-        if (txt.length == 0) continue;
-        [pairs addObject:@[@(t), txt]];
+        NSArray<NSString *> *parts = LRCTTMLSplit(inner);
+        if (parts[0].length == 0) continue;
+        [pairs addObject:@[@(t), parts[0], @(0), parts[1]]];
     }
     LRCCommit(pairs, @"ttml");
 }
@@ -530,7 +672,7 @@ static void LRCYRCCollect(NSString *body, NSMutableArray *pairs)
     NSRegularExpression *reTxtHead = [NSRegularExpression regularExpressionWithPattern:
         @"^\\[(\\d+),\\d+\\]" options:0 error:NULL];
     NSRegularExpression *reWordTag = [NSRegularExpression regularExpressionWithPattern:
-        @"\\(\\d+,\\d+,-?\\d+\\)" options:0 error:NULL];
+        @"\\(\\d+,\\d+(?:,-?\\d+)?\\)" options:0 error:NULL];
     NSRegularExpression *reJT = [NSRegularExpression regularExpressionWithPattern:
         @"\"t\"\\s*:\\s*(\\d+)" options:0 error:NULL];
     NSRegularExpression *reJTx = [NSRegularExpression regularExpressionWithPattern:
@@ -586,6 +728,7 @@ static void LRCTryParseYRC(NSString *body)
     un = [un stringByReplacingOccurrencesOfString:@"\\n" withString:@"\n"];
     un = [un stringByReplacingOccurrencesOfString:@"\\/" withString:@"/"];
     if (![un isEqualToString:body]) LRCYRCCollect(un, pairs);
+    if ((NSInteger)pairs.count < 2) { LRCTryParsePlain(body); return; }
     LRCCommit(pairs, @"netease-yrc");
 }
 
@@ -604,13 +747,48 @@ static double LRCParseOffsetTag(NSString *body)
 
 static NSString *LRCToSimp(NSString *s);
 
+/// 无时间戳裸文本兜底：接口返回纯歌词行（没有 [mm:ss] 时间轴）时，
+/// 按行序号均匀分配单调时间顺序滚动，不强求逐句对齐；名单/信封/JSON 残留行先剔除。
+static void LRCTryParsePlain(NSString *body)
+{
+    if (![body isKindOfClass:[NSString class]] || body.length == 0) return;
+    NSRegularExpression *tsRe = [NSRegularExpression regularExpressionWithPattern:
+        @"\\[\\d{1,3}:\\d{1,2}" options:0 error:NULL];
+    NSRegularExpression *hdrRe = [NSRegularExpression regularExpressionWithPattern:
+        @"^\\s*\\[(ti|ar|al|offset|length|by|re|ve|length):"
+            options:NSRegularExpressionCaseInsensitive error:NULL];
+    NSMutableArray<NSString *> *lines = [NSMutableArray array];
+    for (NSString *raw in [body componentsSeparatedByString:@"\n"]) {
+        NSString *ln = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (ln.length == 0) continue;
+        if (LRCIsJunkLine(ln)) continue;
+        if (LRCIsCreditLine(ln)) continue;
+        if (tsRe && [tsRe firstMatchInString:ln options:0 range:NSMakeRange(0, ln.length)]) continue;
+        if (hdrRe && [hdrRe firstMatchInString:ln options:0 range:NSMakeRange(0, ln.length)]) continue;
+        NSString *txt = LRCToSimp(LRCStripTags(ln));
+        if (txt.length == 0) continue;
+        [lines addObject:txt];
+    }
+    if ((NSInteger)lines.count < 2) return;
+    NSUInteger n = lines.count;
+    double step = 1.5;
+    if (gDuration > 8) step = gDuration / (n + 1);
+    if (step < 0.8) step = 0.8;
+    NSMutableArray *pairs = [NSMutableArray array];
+    for (NSUInteger i = 0; i < n; i++) {
+        double t = (double)i * step;
+        [pairs addObject:@[@(t), lines[i], @(0), @""]];
+    }
+    LRCCommit(pairs, @"plain");
+}
+
 static void LRCTryParseLRC(NSString *body)
 {
     NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:
         @"\\[(\\d{1,3}):(\\d{1,2}(?:\\.\\d{1,3})?)\\]([^\\[\\]]*)" options:0 error:NULL];
     if (!re) return;
     NSArray *ms = [re matchesInString:body options:0 range:NSMakeRange(0, body.length)];
-    if (ms.count < 2) return;
+    if (ms.count < 2) { LRCTryParsePlain(body); return; }
     double shift = LRCParseOffsetTag(body);
     if (shift != 0) LRC(@"lrc offset tag=%+.2fs", -shift);
     NSMutableArray *pairs = [NSMutableArray array];
@@ -619,7 +797,7 @@ static void LRCTryParseLRC(NSString *body)
         double ss = [[body substringWithRange:[m rangeAtIndex:2]] doubleValue];
         NSString *txt = LRCStripTags([body substringWithRange:[m rangeAtIndex:3]]);
         txt = [txt stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        txt = LRCToSimp(txt);   // LRCLIB 多为繁体，统一转简体显示
+        txt = LRCToSimp(txt);   // 部分繁体歌词统一转简体显示
         if (txt.length == 0) continue;
         double t = mm * 60.0 + ss - shift;
         if (t < 0) t = 0;
@@ -638,11 +816,95 @@ static void LRCTryParseJSON(NSString *body)
     }
 }
 
+#pragma mark - 翻译（辅助时间轴，按就近时间对齐到原文行）
+
+/// 把辅助正文（翻译 LRC/YRC）解析成 时间 → 文本 的字典
+static NSDictionary<NSNumber *, NSString *> *LRCParseAuxBody(NSString *body)
+{
+    NSMutableDictionary *dict = [NSMutableDictionary dictionary];
+    if (![body isKindOfClass:[NSString class]] || body.length == 0) return dict;
+    body = [body stringByReplacingOccurrencesOfString:@"\\n" withString:@"\n"];
+    body = [body stringByReplacingOccurrencesOfString:@"\\\"" withString:@"\""];
+    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:
+        @"\\[(\\d{1,3}):(\\d{1,2}(?:\\.\\d{1,3})?)\\]([^\\[\\]]*)" options:0 error:NULL];
+    if (re) {
+        NSArray *ms = [re matchesInString:body options:0 range:NSMakeRange(0, body.length)];
+        for (NSTextCheckingResult *m in ms) {
+            double mm = [[body substringWithRange:[m rangeAtIndex:1]] doubleValue];
+            double ss = [[body substringWithRange:[m rangeAtIndex:2]] doubleValue];
+            NSString *txt = LRCCleanText(LRCStripTags([body substringWithRange:[m rangeAtIndex:3]]));
+            if (txt.length) dict[@(mm * 60.0 + ss)] = txt;
+        }
+    }
+    // YRC 逐字形态（网易云 ytlrc 可能是 JSON 内嵌串）
+    NSMutableArray *pairs = [NSMutableArray array];
+    LRCYRCCollect(body, pairs);
+    NSString *un = [body stringByReplacingOccurrencesOfString:@"\\\"" withString:@"\""];
+    un = [un stringByReplacingOccurrencesOfString:@"\\n" withString:@"\n"];
+    if (![un isEqualToString:body]) LRCYRCCollect(un, pairs);
+    for (NSArray *p in pairs) {
+        NSString *txt = LRCCleanText(p[1]);
+        if (txt.length) dict[p[0]] = txt;
+    }
+    return dict;
+}
+
+static NSString *LRCNearestAux(NSDictionary<NSNumber *, NSString *> *dict, double t)
+{
+    if (!dict.count) return nil;
+    // 对齐窗口放宽到 0.60s：汽水/QQ 等源正文 KRC 常比翻译 LRC 快 0.15~0.25s，
+    // 旧 0.15s 会把大部分翻译整行漏掉；仍取时间差最小的一条，跨段大偏差不会误配。
+    double best = 0.60;
+    NSString *hit = nil;
+    for (NSNumber *k in dict) {
+        double d = fabs(k.doubleValue - t);
+        if (d <= best) { best = d; hit = dict[k]; }
+    }
+    return hit.length ? hit : nil;
+}
+
+/// 把翻译字典按就近时间对齐进当前内存词行；已有非空翻译保留，不被空字典覆盖
+static void LRCMergeAux(NSDictionary *trans)
+{
+    NSArray<NSNumber *> *ts, *oldTr;
+    @synchronized ([NSNull null]) {
+        ts = [gTimes copy]; oldTr = [gTrans copy];
+    }
+    NSMutableArray *tr = [NSMutableArray array];
+    for (NSUInteger i = 0; i < ts.count; i++) {
+        double t = ts[i].doubleValue;
+        NSString *ot = (i < oldTr.count) ? (NSString *)oldTr[i] : @"";
+        [tr addObject:(ot.length ? ot : (LRCNearestAux(trans, t) ?: @""))];
+    }
+    @synchronized ([NSNull null]) { gTrans = tr; }
+}
+
+static void LRCSaveAuxCache(NSString *title, NSString *artist);
+
+/// 从拦截到的原始信封（网易云/QQ JSON）里抽出翻译回填到当前词行
+static void LRCExtractAuxEnvelope(NSString *body)
+{
+    if (!body.length) return;
+    NSDictionary *j = [NSJSONSerialization JSONObjectWithData:[body dataUsingEncoding:NSUTF8StringEncoding] options:0 error:NULL];
+    if (![j isKindOfClass:[NSDictionary class]]) return;
+    NSMutableDictionary *auxTr = [NSMutableDictionary dictionary];
+    for (NSString *k in @[@"tlyric", @"ytlrc", @"trans"]) {
+        id v = j[k];
+        NSString *txt = [v isKindOfClass:[NSDictionary class]] ? v[@"lyric"] : ([v isKindOfClass:[NSString class]] ? v : nil);
+        [auxTr addEntriesFromDictionary:LRCParseAuxBody(txt)];
+    }
+    if (auxTr.count == 0) return;
+    LRCMergeAux(auxTr);
+    LRCSaveAuxCache(gRealTitle, gRealArtist);
+    LRCForceRepushNow();
+}
+
 /// 判断这段歌词是否属于当前正在播的这首歌（Coda 会并发请求一大票歌，必须过滤）
 
 static NSUInteger LRCLyricScore(NSString *s);
 static NSString *LRCNameKey(NSString *t);
 static NSString *LRCArtistCore(NSString *s);
+static NSString *LRCTitleAlias(NSString *t);
 static BOOL LRCIsLyricURL(NSString *u);
 static BOOL LRCOfflineLyricIsCurrent(NSString *path);
 
@@ -661,6 +923,45 @@ static BOOL LRCLooseArtistMatch(NSString *x, NSString *y)
     NSString *kx = LRCArtistCore(x), *ky = LRCArtistCore(y);
     if (!kx.length || !ky.length) return NO;
     return [kx isEqualToString:ky] || [kx containsString:ky] || [ky containsString:kx];
+}
+
+/// 统一候选打分：歌名/歌手/时长三要素。out 返回命中类型与是否应排除；未传 out 可传 NULL。
+/// 记分：歌名相等 10、互为包含 7、否则 5；歌手命中 +8；时长差 <2s +10 / <5s +6 / <14s +2。
+static double LRCSongMatch(NSString *ourTitle, NSString *ourArtist,
+                           NSString *candName, NSString *candArtist,
+                           double candDur, double ourDur,
+                           BOOL *outNameExact, BOOL *outNameHit,
+                           BOOL *outArtistHit, BOOL *outRejected)
+{
+    NSString *bareKey = LRCNameKey(LRCBareTitle(ourTitle));
+    NSString *aliasKey = LRCNameKey(LRCTitleAlias(ourTitle));
+    NSString *candKey = LRCNameKey(candName);
+    BOOL nameExact = (candKey.length && bareKey.length && [candKey isEqualToString:bareKey])
+                  || (candKey.length && aliasKey.length && [candKey isEqualToString:aliasKey]);
+    BOOL nameHit = nameExact;
+    if (!nameHit && candKey.length) {
+        if (bareKey.length >= 2 && ([candKey containsString:bareKey] || [bareKey containsString:candKey])) nameHit = YES;
+        else if (aliasKey.length >= 2 && ([candKey containsString:aliasKey] || [aliasKey containsString:candKey])) nameHit = YES;
+    }
+    NSString *ourAc = LRCArtistCore(ourArtist);
+    NSString *candAc = LRCArtistCore(candArtist);
+    BOOL artistHit = ourAc.length && candAc.length &&
+        ([candAc containsString:ourAc] || [ourAc containsString:candAc]);
+
+    double score = nameExact ? 10 : (nameHit ? 7 : 5);
+    if (artistHit) score += 8;
+    if (ourDur > 1 && candDur > 1) {
+        double dd = fabs(candDur - ourDur);
+        if (dd < 2) score += 10; else if (dd < 5) score += 6; else if (dd < 14) score += 2;
+    }
+    // 歌手对不上时，仅在「歌名命中 + 时长贴近 ≤5s」下放行记宽松候选，其余排除
+    BOOL reject = ourAc.length && !artistHit &&
+        !(nameHit && ourDur > 5 && candDur > 5 && fabs(candDur - ourDur) <= 5);
+    if (outNameExact) *outNameExact = nameExact;
+    if (outNameHit) *outNameHit = nameHit;
+    if (outArtistHit) *outArtistHit = artistHit;
+    if (outRejected) *outRejected = reject;
+    return score;
 }
 
 /// 抽取 LRC 头标签 [ti:xxx] / [ar:xxx]（离线文件/纯正文 LRC 常把歌名写在头里）
@@ -785,6 +1086,52 @@ static BOOL LRCBodyBelongsToCurrent(NSString *body, NSString *url)
     return stable && LRCCountTimedLines(body) >= 12;
 }
 
+/// 按请求 URL 特征推断上游歌词源；无法可靠判断时返回 nil（状态行回退“应用内歌词”）。
+static NSString *LRCSourceFromURL(NSString *url)
+{
+    if (![url isKindOfClass:[NSString class]] || url.length == 0) return nil;
+    NSString *l = url.lowercaseString;
+    if ([l hasPrefix:@"json-object"]) return nil;
+    // 网易云系（官方端点 + 各三方镜像）
+    if ([l containsString:@"163.com"] || [l containsString:@"163_music"] ||
+        [l containsString:@"wy_song"] || [l containsString:@"netease"] ||
+        [l containsString:@"kangqiovo"] || [l containsString:@"bileizhen"] ||
+        [l containsString:@"source=netease"]) return @"netease";
+    // QQ 音乐系（官方端点 + 三方镜像 / 加密解链端点）
+    if ([l containsString:@"qq.com"] || [l containsString:@"qqmusic"] ||
+        [l containsString:@"music_open_api"] || [l containsString:@"vkeys"] ||
+        [l containsString:@"qmc.php"] || [l containsString:@"qq.music"]) return @"qq";
+    // 酷狗音乐系
+    if ([l containsString:@"kugou"] || [l containsString:@"kg_song"] ||
+        [l hasSuffix:@"/kg"] || [l rangeOfString:@"kg="].location != NSNotFound) return @"kugou";
+    // 汽水音乐系（含三方镜像 qishui2.php）
+    if ([l containsString:@"qishui"] || [l containsString:@"douyin"]) return @"qishui";
+    // 波点/酷我系
+    if ([l containsString:@"kuwo"] || [l containsString:@"bodian"]) return @"bodian";
+    if ([l containsString:@"lrclib"]) return @"lrclib";
+    return nil;
+}
+
+/// 按正文信封特征推断上游歌词源；无法可靠判断时返回 nil。
+static NSString *LRCSourceFromBody(NSString *body)
+{
+    if (![body isKindOfClass:[NSString class]] || body.length == 0) return nil;
+    NSString *b = body.lowercaseString;
+    // 聚合信封显式声明的上游 source 字段（如 {"requested":"automatic","source":"qqMusic",...}）
+    if ([b containsString:@"\"source\":\"qqmusic\""]) return @"qq";
+    if ([b containsString:@"\"source\":\"netease\""]) return @"netease";
+    if ([b containsString:@"\"source\":\"kugou\""]) return @"kugou";
+    if ([b containsString:@"\"source\":\"qishui\""]) return @"qishui";
+    if ([b containsString:@"\"source\":\"bodian\""]) return @"bodian";
+    // QQ 信封：{"main":{"format":"qrc",...}} / 译文字段 contentts
+    if ([b containsString:@"\"main\""] && ([b containsString:@"qrc"] || [b containsString:@"contentts"])) return @"qq";
+    if ([b containsString:@"contentts"]) return @"qq";
+    // 网易云信封：lrc / yrc / tlyric / ytlrc 字段
+    if ([b containsString:@"\"lrc\""] || [b containsString:@"\"yrc\""] ||
+        [b containsString:@"tlyric"] || [b containsString:@"ytlrc"]) return @"netease";
+    return nil;
+}
+
 /// 已解码成文本后的统一检查：URL 特征 / 正文特征命中其一，再确认归属本首歌后解析。
 static void LRCInspectText(NSString *url, NSString *body)
 {
@@ -823,21 +1170,34 @@ static void LRCInspectText(NSString *url, NSString *body)
         LRC(@"body head: %@", [head stringByReplacingOccurrencesOfString:@"\n" withString:@"⏎"]);
     }
 
+    // 被动拦截正文：正文信封自描述优先（{"source":"netease",...}），URL 特征只在正文
+    // 沉默时兜底；纯 JSON 回调回退最近歌词端点，用完即清，避免端点泄漏到下一条无关正文。
+    // 推断不出则留空，状态行回退“应用内歌词”，不编造来源。
+    NSString *bodySrc = LRCSourceFromBody(body);
+    NSString *urlSrc = LRCSourceFromURL(url);
+    if (!urlSrc && [url.lowercaseString hasPrefix:@"json-object"] &&
+        gLastReqURL.length && LRCIsLyricURL(gLastReqURL)) {
+        urlSrc = LRCSourceFromURL(gLastReqURL);
+    }
+    gPassiveSource = bodySrc ?: urlSrc;
+    gLastReqURL = nil;
+
     // 插件自取模式只在空词时解析，避免自取结果被并发拦截的旧体覆盖；原生模式
     // 允许后续通过归属校验的本首词替换早先可能陈旧的内存词（不锁死第一份）。
     BOOL native = LRCNativeMode();
     @try {
         if ([body rangeOfString:@"<tt" options:NSCaseInsensitiveSearch].location != NSNotFound) {
-            if (!native || gTexts.count < 2) LRCTryParseTTML(body);
+            if (native || gTexts.count < 2) LRCTryParseTTML(body);
         }
-        if (!native || gTexts.count < 2) LRCTryParseLRC(body);
-        if (!native || gTexts.count < 2) LRCTryParseJSON(body);
+        if (native || gTexts.count < 2) LRCTryParseLRC(body);
+        if (native || gTexts.count < 2) LRCTryParseJSON(body);
         // 网易云常把制作名单写成 JSON 行（{"t":0,"c":[{"tx":"作词: …"}]}）混在 LRC 正文里，
         // LRC 正则取不到，必须再走 YRC/JSON 解析，否则前奏看不到词曲名单。
-        if (!native || gTexts.count < 2) LRCTryParseYRC(body);
+        if (native || gTexts.count < 2) LRCTryParseYRC(body);
     } @catch (NSException *e) {
         LRC(@"parse exception: %@", e.reason);
     }
+    LRCExtractAuxEnvelope(body);
 }
 
 static void LRCInspectBody(NSString *url, NSData *data)
@@ -856,6 +1216,7 @@ static void LRCInspectTrustedText(NSString *tag, NSString *body)
 {
     if (gParsingOwn || !body.length) return;
     gCapturedBodies++;
+    gPassiveSource = tag.length ? tag : gPassiveSource;
     LRC(@"hit#%d trusted=%@ bytes=%lu", gCapturedBodies, tag, (unsigned long)body.length);
     @try {
         if ([body rangeOfString:@"<tt" options:NSCaseInsensitiveSearch].location != NSNotFound)
@@ -866,6 +1227,7 @@ static void LRCInspectTrustedText(NSString *tag, NSString *body)
     } @catch (NSException *e) {
         LRC(@"parse exception: %@", e.reason);
     }
+    LRCExtractAuxEnvelope(body);
 }
 
 #pragma mark - 网络拦截
@@ -884,6 +1246,8 @@ static NSURLSessionDataTask *LRC_dataTaskWithRequest(id self, SEL _cmd, NSURLReq
     @try {
         static int loggedURLs = 0;
         NSString *u = req.URL.absoluteString;
+        // 只记录歌词相关端点，歌单/推荐/专辑等无关请求不污染来源反查
+        if (u.length && LRCIsLyricURL(u)) gLastReqURL = [u copy];
         if (u.length && loggedURLs < 40) {
             loggedURLs++;
             LRC(@"req#%d %@", loggedURLs, u.length > 150 ? [u substringToIndex:150] : u);
@@ -981,6 +1345,7 @@ static void LRC_resume(id self, SEL _cmd)
         NSURLRequest *r = [(NSURLSessionTask *)self originalRequest];
         NSString *u = r.URL.absoluteString;
         BOOL lyricish = (u.length && LRCIsLyricURL(u));
+        if (lyricish) gLastReqURL = [u copy];
         if (u.length && (gPlayingSeen || lyricish)) {
             static int n = 0;
             if (n < 200) {
@@ -1010,15 +1375,15 @@ static DataInitURLIMP gOrigDataInitURL = NULL;
 typedef NSData *(*DataContentsURLIMP)(id, SEL, NSURL *, NSDataReadingOptions, NSError **);
 static DataContentsURLIMP gOrigDataContentsURL = NULL;
 
-/// 已知非歌词文件：插件注册表、AMLL 索引、本地索引等，直接不进解析
+/// 已知非歌词文件：插件注册表、本地索引等，直接不进解析
 static BOOL LRCPathIsNonLyric(NSString *path)
 {
     if (![path isKindOfClass:[NSString class]] || path.length == 0) return NO;
     static NSArray *deny = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        deny = @[@"registry.json", @"raw-lyrics-index", @"amll_index.jsonl",
-                 @"Plugins/registry", @"plugins/registry", @"Offline/metadata/track-"];
+        deny = @[@"registry.json", @"Plugins/registry", @"plugins/registry",
+                 @"Offline/metadata/track-"];
     });
     for (NSString *k in deny)
         if ([path rangeOfString:k options:NSCaseInsensitiveSearch].location != NSNotFound) return YES;
@@ -1336,8 +1701,10 @@ static void LRCHookSession(void)
 #pragma mark - 自取歌词（公开 LRC 接口，不依赖 App 的加密通道）
 
 static void LRCTick(void);   // 前向声明：取到词后立刻推一次
-static void LRCFetchLRCLIB(NSString *title, NSString *artist, double duration, int attempt);
 static void LRCFetchQQ(NSString *title, NSString *artist, double duration, int attempt);
+static void LRCFetchBodian(NSString *title, NSString *artist, double duration, int attempt);
+static void LRCFetchLRCLIB(NSString *title, NSString *artist, double duration, int attempt);
+static void LRCFetchAMLL(NSString *title, NSString *artist, double duration, int attempt);
 static void LRCInstallEntryOn(UIViewController *vc);
 
 static NSTimeInterval gNECoolUntil = 0;   // 网易云 web 接口冷却
@@ -1352,10 +1719,8 @@ static void LRCNetEaseBlocked(NSString *why)
         return;
     }
     gNECoolUntil = CFAbsoluteTimeGetCurrent() + 10 * 60;
-    LRC(@"网易云两套接口都被风控(%@)，10 分钟内只走 QQ/LRCLIB", why ?: @"?");
+    LRC(@"网易云两套接口都被风控(%@)，10 分钟内只走 QQ/酷狗/汽水/波点", why ?: @"?");
 }
-
-static BOOL LRCFetchStale(void) { return gFetchGen != gTrackGen; }
 
 static NSString *LRCURLEncode(NSString *s)
 {
@@ -1490,6 +1855,7 @@ static void LRCAcceptTrack(unsigned long long hid, NSString *title, NSString *ar
     gFetchCount = 0;
     gFetchAt = 0;
     gParsingOwn = 0;
+    gWinnerOwn = 0;
     gOwnTag = nil;
     gNativeFallback = 0;
     gLastActive = -1;
@@ -1527,10 +1893,15 @@ static BOOL LRCLoadCache(NSString *title, NSString *artist)
         if (!p) return NO;
         NSString *txt = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:NULL];
         if (txt.length < 40) return NO;
-        // 侧车文件记录缓存歌词的原始来源（qq/netease/lrclib/amll），便于显示「QQ音乐缓存」
+        // 侧车文件记录缓存歌词的原始来源（qq/netease/kugou/qishui/bodian），便于显示「QQ音乐缓存」
         NSString *side = [[p stringByDeletingPathExtension] stringByAppendingPathExtension:@"src"];
         NSString *origin = [NSString stringWithContentsOfFile:side encoding:NSUTF8StringEncoding error:NULL];
         origin = [origin stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        // 显式选定来源时，其他来源的缓存不直接命中，回到选定源重新检索，避免跳源
+        if (LRCIsExplicitSource() && origin.length && ![origin isEqualToString:gPrefSource]) {
+            LRC(@"显式来源 %@ 跳过他源缓存(origin=%@)，重新检索", gPrefSource, origin);
+            return NO;
+        }
         LRCResetLyrics();
         gParsingOwn = 1;
         gOwnTag = origin.length ? [origin stringByAppendingString:@"-cache"] : @"cache";
@@ -1538,6 +1909,10 @@ static BOOL LRCLoadCache(NSString *title, NSString *artist)
         LRCTryParseYRC(txt);
         gParsingOwn = 0; gOwnTag = nil;
         if (gTexts.count >= 2) {
+            NSString *base = [p stringByDeletingPathExtension];
+            NSDictionary *auxTr = LRCParseAuxBody([NSString stringWithContentsOfFile:[base stringByAppendingPathExtension:@"trc"]
+                                                                           encoding:NSUTF8StringEncoding error:NULL]);
+            LRCMergeAux(auxTr);
             LRC(@"lyrics from cache %@ origin=%@ lines=%lu", p.lastPathComponent, origin.length ? origin : @"unknown", (unsigned long)gTexts.count);
             return YES;
         }
@@ -1556,33 +1931,52 @@ static void LRCSaveCache(NSString *title, NSString *artist, NSString *lrc, NSStr
     } @catch (NSException *e) {}
 }
 
+/// 翻译随词一并落缓存：.trc 中文翻译 LRC；无内容则删除旧文件
+static void LRCSaveAuxCache(NSString *title, NSString *artist)
+{
+    @try {
+        NSString *p = LRCCachePath(LRCBareTitle(title), artist);
+        if (!p) return;
+        NSArray<NSNumber *> *ts; NSArray<NSString *> *tr;
+        @synchronized ([NSNull null]) { ts = [gTimes copy]; tr = [gTrans copy]; }
+        NSMutableString *trc = [NSMutableString string];
+        for (NSUInteger i = 0; i < ts.count; i++) {
+            double t = ts[i].doubleValue;
+            NSString *trLine = (i < tr.count) ? tr[i] : @"";
+            if (trLine.length) [trc appendFormat:@"[%02d:%05.2f]%@\n", (int)(t / 60), fmod(t, 60), trLine];
+        }
+        NSString *trcPath = [[p stringByDeletingPathExtension] stringByAppendingPathExtension:@"trc"];
+        if (trc.length) [trc writeToFile:trcPath atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+        else [[NSFileManager defaultManager] removeItemAtPath:trcPath error:NULL];
+    } @catch (NSException *e) {}
+}
+
 static void LRCRemoveCacheFile(NSString *title, NSString *artist)
 {
     @try {
         NSString *p = LRCCachePath(LRCBareTitle(title), artist);
         if (!p) return;
         [[NSFileManager defaultManager] removeItemAtPath:p error:NULL];
-        NSString *side = [[p stringByDeletingPathExtension] stringByAppendingPathExtension:@"src"];
-        [[NSFileManager defaultManager] removeItemAtPath:side error:NULL];
+        NSString *base = [p stringByDeletingPathExtension];
+        // rom 为旧版音译侧车，已弃用；清缓存时一并清理历史遗留
+        for (NSString *ext in @[@"src", @"trc", @"rom"])
+            [[NSFileManager defaultManager] removeItemAtPath:[base stringByAppendingPathExtension:ext] error:NULL];
     } @catch (NSException *e) {}
 }
 
+static NSString *const LRCSafariUA = @"Mozilla/5.0 (iPhone; CPU iPhone OS 16_4 like Mac OS X) AppleWebKit/605.1.15 (Gecko) Mobile/15E148";
+
 /// 直接调用原始实现发请求，避免被我们自己的 NSURLSession hook 再包一层
-static void LRCRequestH(NSString *urlStr, NSString *referer,
+static void LRCRequestH(NSString *urlStr, NSString *referer, NSString *ua,
                        void (^done)(NSData *d, NSInteger code, NSString *err))
 {
     @try {
         NSURL *u = [NSURL URLWithString:urlStr];
         if (!u) { done(nil, -1, @"bad url"); return; }
         NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:u];
-        req.timeoutInterval = [urlStr containsString:@"raw-lyrics-index"] ? 30 : ([urlStr containsString:@"lrclib.net"] || [urlStr containsString:@"raw-lyrics/"]) ? 15 : 8;
+        req.timeoutInterval = 8;
         [req setValue:(referer.length ? referer : @"https://music.163.com/") forHTTPHeaderField:@"Referer"];
-        if ([urlStr containsString:@"lrclib.net"]) {
-            [req setValue:@"CodaLyrics/10.0 (https://coda.local)" forHTTPHeaderField:@"User-Agent"];
-        } else {
-            [req setValue:@"Mozilla/5.0 (iPhone; CPU iPhone OS 16_4 like Mac OS X) AppleWebKit/605.1.15 (Gecko) Mobile/15E148"
-                forHTTPHeaderField:@"User-Agent"];
-        }
+        [req setValue:(ua.length ? ua : LRCSafariUA) forHTTPHeaderField:@"User-Agent"];
         // 锁屏/切后台时 App 会被挂起，申请一小段后台时间把请求跑完
         __block id bgTok = nil;
         Class appCls = NSClassFromString(@"UIApplication");
@@ -1636,12 +2030,406 @@ static void LRCRequestH(NSString *urlStr, NSString *referer,
 
 static void LRCRequest(NSString *urlStr, void (^done)(NSData *d, NSInteger code, NSString *err))
 {
-    LRCRequestH(urlStr, @"https://music.163.com/", done);
+    LRCRequestH(urlStr, @"https://music.163.com/", LRCSafariUA, done);
+}
+
+/// 波点/酷我新后端需要带设备头（plat/channel/ver/devid/qimei36…），单独构造请求。
+/// devid 进程内固定一个 UUID 即可，服务端只做设备标识，不要求持久化。
+static NSString *LRCBodianDevid(void)
+{
+    static NSString *devid = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ devid = [[NSUUID UUID] UUIDString]; });
+    return devid;
+}
+
+static void LRCRequestBodian(NSString *urlStr, void (^done)(NSData *d, NSInteger code, NSString *err))
+{
+    @try {
+        NSURL *u = [NSURL URLWithString:urlStr];
+        if (!u) { done(nil, -1, @"bad url"); return; }
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:u];
+        req.timeoutInterval = 8;
+        [req setValue:@"win" forHTTPHeaderField:@"plat"];
+        [req setValue:@"W1" forHTTPHeaderField:@"channel"];
+        [req setValue:@"1.1.7" forHTTPHeaderField:@"ver"];
+        [req setValue:@"13" forHTTPHeaderField:@"svrver"];
+        [req setValue:@"application/json" forHTTPHeaderField:@"api-ver"];
+        [req setValue:@"Windows" forHTTPHeaderField:@"brand"];
+        [req setValue:@"wifi" forHTTPHeaderField:@"net"];
+        [req setValue:LRCBodianDevid() forHTTPHeaderField:@"devid"];
+        [req setValue:LRCBodianDevid() forHTTPHeaderField:@"qimei36"];
+        [req setValue:@"Dart/3.3 (dart:io)" forHTTPHeaderField:@"User-Agent"];
+        NSURLSession *ss = [NSURLSession sharedSession];
+        NSURLSessionDataTask *task = [ss dataTaskWithRequest:req completionHandler:
+            ^(NSData *d, NSURLResponse *r, NSError *e) {
+                NSInteger code = -1;
+                if ([r isKindOfClass:[NSHTTPURLResponse class]]) code = [(NSHTTPURLResponse *)r statusCode];
+                done(d, code, e ? e.localizedDescription : nil);
+            }];
+        [task resume];
+    } @catch (NSException *e) { done(nil, -1, e.reason); }
+}
+
+/// 本路取词放弃：记录原因并释放取词忙标记（自动模式下其他源并行兜底）
+static void LRCNoLyric(NSString *note)
+{
+    gFetchNote = note;
+    gFetching = 0;
 }
 
 /// 第二来源：QQ 音乐（搜索结果带 interval 时长，歌词是标准 LRC，版权库和网易云互补）
 static void LRCQQSmartbox(NSString *q, NSString *bare, NSString *alias,
                           NSString *title, NSString *artist, double duration, int attempt, BOOL allowAlias);
+
+/// 酷狗音乐：公开搜索 → 歌词候选 → KRC 下载解密；正文逐句时间轴，翻译按行对齐
+static void LRCFetchKugou(NSString *title, NSString *artist, double duration, int attempt);
+
+/// 清洗 QQ 备用翻译 LRC：去掉头标签、假名注释、占位行与模型署名行
+static NSString *LRCQQCleanTransBody(NSString *raw)
+{
+    NSMutableString *out = [NSMutableString string];
+    if (![raw isKindOfClass:[NSString class]] || raw.length == 0) return out;
+    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:
+        @"\\[(\\d{1,3}):(\\d{1,2}(?:\\.\\d{1,3})?)\\](.*)" options:0 error:NULL];
+    for (NSString *ln in [raw componentsSeparatedByString:@"\n"]) {
+        NSString *t = [ln stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (t.length == 0) continue;
+        if ([t hasPrefix:@"[ti:"] || [t hasPrefix:@"[ar:"] || [t hasPrefix:@"[al:"] ||
+            [t hasPrefix:@"[by:"] || [t hasPrefix:@"[offset:"] || [t hasPrefix:@"[kana:"]) continue;
+        NSTextCheckingResult *m = [re firstMatchInString:t options:0 range:NSMakeRange(0, t.length)];
+        if (!m) continue;
+        NSString *txt = [[t substringWithRange:[m rangeAtIndex:3]] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (txt.length == 0 || [txt isEqualToString:@"//"]) continue;
+        if ([txt containsString:@"歌词翻译由"] || [txt containsString:@"大模型"] || [txt containsString:@"AI翻译"]) continue;
+        [out appendFormat:@"%@\n", t];
+    }
+    return out;
+}
+
+// MARK: - QQ QRC 私有变体 3DES（Brad Conte 手写 DES，标准库不可解，须逐字移植）
+
+typedef unsigned char qdes_byte;
+typedef unsigned int  qdes_word;
+enum { QDES_ENCRYPT = 1, QDES_DECRYPT = 0 };
+
+#define QDES_BITNUM(a, b, c) (((a[(b) / 32 * 4 + 3 - (b) % 32 / 8] >> (7 - (b % 8))) & 0x01) << (c))
+#define QDES_BITNUMINTR(a, b, c) ((((a) >> (31 - (b))) & 0x00000001) << (c))
+#define QDES_BITNUMINTL(a, b, c) ((((a) << (b)) & 0x80000000) >> (c))
+#define QDES_SBOXBIT(a) (((a)&0x20) | (((a)&0x1f) >> 1) | (((a)&0x01) << 4))
+
+static const qdes_byte qdes_sbox1[64] = {
+    14, 4, 13, 1, 2, 15, 11, 8, 3, 10, 6, 12, 5, 9, 0, 7,
+    0, 15, 7, 4, 14, 2, 13, 1, 10, 6, 12, 11, 9, 5, 3, 8,
+    4, 1, 14, 8, 13, 6, 2, 11, 15, 12, 9, 7, 3, 10, 5, 0,
+    15, 12, 8, 2, 4, 9, 1, 7, 5, 11, 3, 14, 10, 0, 6, 13};
+static const qdes_byte qdes_sbox2[64] = {
+    15, 1, 8, 14, 6, 11, 3, 4, 9, 7, 2, 13, 12, 0, 5, 10,
+    3, 13, 4, 7, 15, 2, 8, 15, 12, 0, 1, 10, 6, 9, 11, 5,
+    0, 14, 7, 11, 10, 4, 13, 1, 5, 8, 12, 6, 9, 3, 2, 15,
+    13, 8, 10, 1, 3, 15, 4, 2, 11, 6, 7, 12, 0, 5, 14, 9};
+static const qdes_byte qdes_sbox3[64] = {
+    10, 0, 9, 14, 6, 3, 15, 5, 1, 13, 12, 7, 11, 4, 2, 8,
+    13, 7, 0, 9, 3, 4, 6, 10, 2, 8, 5, 14, 12, 11, 15, 1,
+    13, 6, 4, 9, 8, 15, 3, 0, 11, 1, 2, 12, 5, 10, 14, 7,
+    1, 10, 13, 0, 6, 9, 8, 7, 4, 15, 14, 3, 11, 5, 2, 12};
+static const qdes_byte qdes_sbox4[64] = {
+    7, 13, 14, 3, 0, 6, 9, 10, 1, 2, 8, 5, 11, 12, 4, 15,
+    13, 8, 11, 5, 6, 15, 0, 3, 4, 7, 2, 12, 1, 10, 14, 9,
+    10, 6, 9, 0, 12, 11, 7, 13, 15, 1, 3, 14, 5, 2, 8, 4,
+    3, 15, 0, 6, 10, 10, 13, 8, 9, 4, 5, 11, 12, 7, 2, 14};
+static const qdes_byte qdes_sbox5[64] = {
+    2, 12, 4, 1, 7, 10, 11, 6, 8, 5, 3, 15, 13, 0, 14, 9,
+    14, 11, 2, 12, 4, 7, 13, 1, 5, 0, 15, 10, 3, 9, 8, 6,
+    4, 2, 1, 11, 10, 13, 7, 8, 15, 9, 12, 5, 6, 3, 0, 14,
+    11, 8, 12, 7, 1, 14, 2, 13, 6, 15, 0, 9, 10, 4, 5, 3};
+static const qdes_byte qdes_sbox6[64] = {
+    12, 1, 10, 15, 9, 2, 6, 8, 0, 13, 3, 4, 14, 7, 5, 11,
+    10, 15, 4, 2, 7, 12, 9, 5, 6, 1, 13, 14, 0, 11, 3, 8,
+    9, 14, 15, 5, 2, 8, 12, 3, 7, 0, 4, 10, 1, 13, 11, 6,
+    4, 3, 2, 12, 9, 5, 15, 10, 11, 14, 1, 7, 6, 0, 8, 13};
+static const qdes_byte qdes_sbox7[64] = {
+    4, 11, 2, 14, 15, 0, 8, 13, 3, 12, 9, 7, 5, 10, 6, 1,
+    13, 0, 11, 7, 4, 9, 1, 10, 14, 3, 5, 12, 2, 15, 8, 6,
+    1, 4, 11, 13, 12, 3, 7, 14, 10, 15, 6, 8, 0, 5, 9, 2,
+    6, 11, 13, 8, 1, 4, 10, 7, 9, 5, 0, 15, 14, 2, 3, 12};
+static const qdes_byte qdes_sbox8[64] = {
+    13, 2, 8, 4, 6, 15, 11, 1, 10, 9, 3, 14, 5, 0, 12, 7,
+    1, 15, 13, 8, 10, 3, 7, 4, 12, 5, 6, 11, 0, 14, 9, 2,
+    7, 11, 4, 1, 9, 12, 14, 2, 0, 6, 10, 13, 15, 3, 5, 8,
+    2, 1, 14, 7, 4, 10, 8, 13, 15, 12, 9, 0, 3, 5, 6, 11};
+
+static void qdes_IP(qdes_word state[], const qdes_byte in[])
+{
+    state[0] = QDES_BITNUM(in, 57, 31) | QDES_BITNUM(in, 49, 30) | QDES_BITNUM(in, 41, 29) | QDES_BITNUM(in, 33, 28) |
+               QDES_BITNUM(in, 25, 27) | QDES_BITNUM(in, 17, 26) | QDES_BITNUM(in, 9, 25) | QDES_BITNUM(in, 1, 24) |
+               QDES_BITNUM(in, 59, 23) | QDES_BITNUM(in, 51, 22) | QDES_BITNUM(in, 43, 21) | QDES_BITNUM(in, 35, 20) |
+               QDES_BITNUM(in, 27, 19) | QDES_BITNUM(in, 19, 18) | QDES_BITNUM(in, 11, 17) | QDES_BITNUM(in, 3, 16) |
+               QDES_BITNUM(in, 61, 15) | QDES_BITNUM(in, 53, 14) | QDES_BITNUM(in, 45, 13) | QDES_BITNUM(in, 37, 12) |
+               QDES_BITNUM(in, 29, 11) | QDES_BITNUM(in, 21, 10) | QDES_BITNUM(in, 13, 9) | QDES_BITNUM(in, 5, 8) |
+               QDES_BITNUM(in, 63, 7) | QDES_BITNUM(in, 55, 6) | QDES_BITNUM(in, 47, 5) | QDES_BITNUM(in, 39, 4) |
+               QDES_BITNUM(in, 31, 3) | QDES_BITNUM(in, 23, 2) | QDES_BITNUM(in, 15, 1) | QDES_BITNUM(in, 7, 0);
+    state[1] = QDES_BITNUM(in, 56, 31) | QDES_BITNUM(in, 48, 30) | QDES_BITNUM(in, 40, 29) | QDES_BITNUM(in, 32, 28) |
+               QDES_BITNUM(in, 24, 27) | QDES_BITNUM(in, 16, 26) | QDES_BITNUM(in, 8, 25) | QDES_BITNUM(in, 0, 24) |
+               QDES_BITNUM(in, 58, 23) | QDES_BITNUM(in, 50, 22) | QDES_BITNUM(in, 42, 21) | QDES_BITNUM(in, 34, 20) |
+               QDES_BITNUM(in, 26, 19) | QDES_BITNUM(in, 18, 18) | QDES_BITNUM(in, 10, 17) | QDES_BITNUM(in, 2, 16) |
+               QDES_BITNUM(in, 60, 15) | QDES_BITNUM(in, 52, 14) | QDES_BITNUM(in, 44, 13) | QDES_BITNUM(in, 36, 12) |
+               QDES_BITNUM(in, 28, 11) | QDES_BITNUM(in, 20, 10) | QDES_BITNUM(in, 12, 9) | QDES_BITNUM(in, 4, 8) |
+               QDES_BITNUM(in, 62, 7) | QDES_BITNUM(in, 54, 6) | QDES_BITNUM(in, 46, 5) | QDES_BITNUM(in, 38, 4) |
+               QDES_BITNUM(in, 30, 3) | QDES_BITNUM(in, 22, 2) | QDES_BITNUM(in, 14, 1) | QDES_BITNUM(in, 6, 0);
+}
+
+static void qdes_InvIP(qdes_word state[], qdes_byte in[])
+{
+    in[3] = QDES_BITNUMINTR(state[1], 7, 7) | QDES_BITNUMINTR(state[0], 7, 6) | QDES_BITNUMINTR(state[1], 15, 5) |
+            QDES_BITNUMINTR(state[0], 15, 4) | QDES_BITNUMINTR(state[1], 23, 3) | QDES_BITNUMINTR(state[0], 23, 2) |
+            QDES_BITNUMINTR(state[1], 31, 1) | QDES_BITNUMINTR(state[0], 31, 0);
+    in[2] = QDES_BITNUMINTR(state[1], 6, 7) | QDES_BITNUMINTR(state[0], 6, 6) | QDES_BITNUMINTR(state[1], 14, 5) |
+            QDES_BITNUMINTR(state[0], 14, 4) | QDES_BITNUMINTR(state[1], 22, 3) | QDES_BITNUMINTR(state[0], 22, 2) |
+            QDES_BITNUMINTR(state[1], 30, 1) | QDES_BITNUMINTR(state[0], 30, 0);
+    in[1] = QDES_BITNUMINTR(state[1], 5, 7) | QDES_BITNUMINTR(state[0], 5, 6) | QDES_BITNUMINTR(state[1], 13, 5) |
+            QDES_BITNUMINTR(state[0], 13, 4) | QDES_BITNUMINTR(state[1], 21, 3) | QDES_BITNUMINTR(state[0], 21, 2) |
+            QDES_BITNUMINTR(state[1], 29, 1) | QDES_BITNUMINTR(state[0], 29, 0);
+    in[0] = QDES_BITNUMINTR(state[1], 4, 7) | QDES_BITNUMINTR(state[0], 4, 6) | QDES_BITNUMINTR(state[1], 12, 5) |
+            QDES_BITNUMINTR(state[0], 12, 4) | QDES_BITNUMINTR(state[1], 20, 3) | QDES_BITNUMINTR(state[0], 20, 2) |
+            QDES_BITNUMINTR(state[1], 28, 1) | QDES_BITNUMINTR(state[0], 28, 0);
+    in[7] = QDES_BITNUMINTR(state[1], 3, 7) | QDES_BITNUMINTR(state[0], 3, 6) | QDES_BITNUMINTR(state[1], 11, 5) |
+            QDES_BITNUMINTR(state[0], 11, 4) | QDES_BITNUMINTR(state[1], 19, 3) | QDES_BITNUMINTR(state[0], 19, 2) |
+            QDES_BITNUMINTR(state[1], 27, 1) | QDES_BITNUMINTR(state[0], 27, 0);
+    in[6] = QDES_BITNUMINTR(state[1], 2, 7) | QDES_BITNUMINTR(state[0], 2, 6) | QDES_BITNUMINTR(state[1], 10, 5) |
+            QDES_BITNUMINTR(state[0], 10, 4) | QDES_BITNUMINTR(state[1], 18, 3) | QDES_BITNUMINTR(state[0], 18, 2) |
+            QDES_BITNUMINTR(state[1], 26, 1) | QDES_BITNUMINTR(state[0], 26, 0);
+    in[5] = QDES_BITNUMINTR(state[1], 1, 7) | QDES_BITNUMINTR(state[0], 1, 6) | QDES_BITNUMINTR(state[1], 9, 5) |
+            QDES_BITNUMINTR(state[0], 9, 4) | QDES_BITNUMINTR(state[1], 17, 3) | QDES_BITNUMINTR(state[0], 17, 2) |
+            QDES_BITNUMINTR(state[1], 25, 1) | QDES_BITNUMINTR(state[0], 25, 0);
+    in[4] = QDES_BITNUMINTR(state[1], 0, 7) | QDES_BITNUMINTR(state[0], 0, 6) | QDES_BITNUMINTR(state[1], 8, 5) |
+            QDES_BITNUMINTR(state[0], 8, 4) | QDES_BITNUMINTR(state[1], 16, 3) | QDES_BITNUMINTR(state[0], 16, 2) |
+            QDES_BITNUMINTR(state[1], 24, 1) | QDES_BITNUMINTR(state[0], 24, 0);
+}
+
+static qdes_word qdes_F(qdes_word state, const qdes_byte key[])
+{
+    qdes_byte lrgstate[6];
+    qdes_word t1, t2;
+    t1 = QDES_BITNUMINTL(state, 31, 0) | ((state & 0xf0000000) >> 1) | QDES_BITNUMINTL(state, 4, 5) |
+         QDES_BITNUMINTL(state, 3, 6) | ((state & 0x0f000000) >> 3) | QDES_BITNUMINTL(state, 8, 11) |
+         QDES_BITNUMINTL(state, 7, 12) | ((state & 0x00f00000) >> 5) | QDES_BITNUMINTL(state, 12, 17) |
+         QDES_BITNUMINTL(state, 11, 18) | ((state & 0x000f0000) >> 7) | QDES_BITNUMINTL(state, 16, 23);
+    t2 = QDES_BITNUMINTL(state, 15, 0) | ((state & 0x0000f000) << 15) | QDES_BITNUMINTL(state, 20, 5) |
+         QDES_BITNUMINTL(state, 19, 6) | ((state & 0x00000f00) << 13) | QDES_BITNUMINTL(state, 24, 11) |
+         QDES_BITNUMINTL(state, 23, 12) | ((state & 0x000000f0) << 11) | QDES_BITNUMINTL(state, 28, 17) |
+         QDES_BITNUMINTL(state, 27, 18) | ((state & 0x0000000f) << 9) | QDES_BITNUMINTL(state, 0, 23);
+    lrgstate[0] = (t1 >> 24) & 0xff; lrgstate[1] = (t1 >> 16) & 0xff; lrgstate[2] = (t1 >> 8) & 0xff;
+    lrgstate[3] = (t2 >> 24) & 0xff; lrgstate[4] = (t2 >> 16) & 0xff; lrgstate[5] = (t2 >> 8) & 0xff;
+    lrgstate[0] ^= key[0]; lrgstate[1] ^= key[1]; lrgstate[2] ^= key[2];
+    lrgstate[3] ^= key[3]; lrgstate[4] ^= key[4]; lrgstate[5] ^= key[5];
+    state = (qdes_word)((qdes_sbox1[QDES_SBOXBIT(lrgstate[0] >> 2)] << 28) |
+             (qdes_sbox2[QDES_SBOXBIT(((lrgstate[0] & 0x03) << 4) | (lrgstate[1] >> 4))] << 24) |
+             (qdes_sbox3[QDES_SBOXBIT(((lrgstate[1] & 0x0f) << 2) | (lrgstate[2] >> 6))] << 20) |
+             (qdes_sbox4[QDES_SBOXBIT(lrgstate[2] & 0x3f)] << 16) |
+             (qdes_sbox5[QDES_SBOXBIT(lrgstate[3] >> 2)] << 12) |
+             (qdes_sbox6[QDES_SBOXBIT(((lrgstate[3] & 0x03) << 4) | (lrgstate[4] >> 4))] << 8) |
+             (qdes_sbox7[QDES_SBOXBIT(((lrgstate[4] & 0x0f) << 2) | (lrgstate[5] >> 6))] << 4) |
+             qdes_sbox8[QDES_SBOXBIT(lrgstate[5] & 0x3f)]);
+    state = QDES_BITNUMINTL(state, 15, 0) | QDES_BITNUMINTL(state, 6, 1) | QDES_BITNUMINTL(state, 19, 2) |
+            QDES_BITNUMINTL(state, 20, 3) | QDES_BITNUMINTL(state, 28, 4) | QDES_BITNUMINTL(state, 11, 5) |
+            QDES_BITNUMINTL(state, 27, 6) | QDES_BITNUMINTL(state, 16, 7) | QDES_BITNUMINTL(state, 0, 8) |
+            QDES_BITNUMINTL(state, 14, 9) | QDES_BITNUMINTL(state, 22, 10) | QDES_BITNUMINTL(state, 25, 11) |
+            QDES_BITNUMINTL(state, 4, 12) | QDES_BITNUMINTL(state, 17, 13) | QDES_BITNUMINTL(state, 30, 14) |
+            QDES_BITNUMINTL(state, 9, 15) | QDES_BITNUMINTL(state, 1, 16) | QDES_BITNUMINTL(state, 7, 17) |
+            QDES_BITNUMINTL(state, 23, 18) | QDES_BITNUMINTL(state, 13, 19) | QDES_BITNUMINTL(state, 31, 20) |
+            QDES_BITNUMINTL(state, 26, 21) | QDES_BITNUMINTL(state, 2, 22) | QDES_BITNUMINTL(state, 8, 23) |
+            QDES_BITNUMINTL(state, 18, 24) | QDES_BITNUMINTL(state, 12, 25) | QDES_BITNUMINTL(state, 29, 26) |
+            QDES_BITNUMINTL(state, 5, 27) | QDES_BITNUMINTL(state, 21, 28) | QDES_BITNUMINTL(state, 10, 29) |
+            QDES_BITNUMINTL(state, 3, 30) | QDES_BITNUMINTL(state, 24, 31);
+    return state;
+}
+
+static void qdes_key_setup(const qdes_byte key[], qdes_byte schedule[][6], int mode)
+{
+    qdes_word i, j, to_gen, C, D;
+    const qdes_word krs[16] = {1, 1, 2, 2, 2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 2, 1};
+    const qdes_word kpc[28] = {56, 48, 40, 32, 24, 16, 8, 0, 57, 49, 41, 33, 25, 17, 9, 1, 58, 50, 42, 34, 26, 18, 10, 2, 59, 51, 43, 35};
+    const qdes_word kpd[28] = {62, 54, 46, 38, 30, 22, 14, 6, 61, 53, 45, 37, 29, 21, 13, 5, 60, 52, 44, 36, 28, 20, 12, 4, 27, 19, 11, 3};
+    const qdes_word kcomp[48] = {13, 16, 10, 23, 0, 4, 2, 27, 14, 5, 20, 9, 22, 18, 11, 3, 25, 7, 15, 6, 26, 19, 12, 1,
+        40, 51, 30, 36, 46, 54, 29, 39, 50, 44, 32, 47, 43, 48, 38, 55, 33, 52, 45, 41, 49, 35, 28, 31};
+    for (i = 0, j = 31, C = 0; i < 28; ++i, --j) C |= QDES_BITNUM(key, kpc[i], j);
+    for (i = 0, j = 31, D = 0; i < 28; ++i, --j) D |= QDES_BITNUM(key, kpd[i], j);
+    for (i = 0; i < 16; ++i) {
+        C = ((C << krs[i]) | (C >> (28 - krs[i]))) & 0xfffffff0;
+        D = ((D << krs[i]) | (D >> (28 - krs[i]))) & 0xfffffff0;
+        to_gen = (mode == QDES_DECRYPT) ? 15 - i : i;
+        for (j = 0; j < 6; ++j) schedule[to_gen][j] = 0;
+        for (j = 0; j < 24; ++j) schedule[to_gen][j / 8] |= QDES_BITNUMINTR(C, kcomp[j], 7 - (j % 8));
+        for (; j < 48; ++j) schedule[to_gen][j / 8] |= QDES_BITNUMINTR(D, kcomp[j] - 27, 7 - (j % 8));
+    }
+}
+
+static void qdes_crypt(const qdes_byte in[], qdes_byte out[], const qdes_byte key[][6])
+{
+    qdes_word state[2], idx, t;
+    qdes_IP(state, in);
+    for (idx = 0; idx < 15; ++idx) {
+        t = state[1];
+        state[1] = qdes_F(state[1], key[idx]) ^ state[0];
+        state[0] = t;
+    }
+    state[0] = qdes_F(state[1], key[15]) ^ state[0];
+    qdes_InvIP(state, out);
+}
+
+static void qdes_three_key_setup(const qdes_byte key[], qdes_byte schedule[][16][6], int mode)
+{
+    if (mode == QDES_ENCRYPT) {
+        qdes_key_setup(&key[0], schedule[0], mode);
+        qdes_key_setup(&key[8], schedule[1], QDES_DECRYPT);
+        qdes_key_setup(&key[16], schedule[2], mode);
+    } else {
+        qdes_key_setup(&key[16], schedule[0], mode);
+        qdes_key_setup(&key[8], schedule[1], QDES_ENCRYPT);
+        qdes_key_setup(&key[0], schedule[2], mode);
+    }
+}
+
+static void qdes_three_crypt(const qdes_byte in[], qdes_byte out[], const qdes_byte key[][16][6])
+{
+    qdes_crypt(in, out, key[0]);
+    qdes_crypt(out, out, key[1]);
+    qdes_crypt(out, out, key[2]);
+}
+
+/// 十六进制串 → 字节
+static NSData *LRCQQHexDecode(NSString *hex)
+{
+    NSString *h = [hex lowercaseString];
+    NSUInteger n = h.length / 2;
+    if (n == 0) return [NSData data];
+    NSMutableData *out = [NSMutableData dataWithLength:n];
+    unsigned char *op = out.mutableBytes;
+    for (NSUInteger i = 0; i < n; ++i) {
+        unichar a = [h characterAtIndex:i * 2], b = [h characterAtIndex:i * 2 + 1];
+        int hi = (a >= 'a') ? a - 'a' + 10 : a - '0';
+        int lo = (b >= 'a') ? b - 'a' + 10 : b - '0';
+        op[i] = (qdes_byte)(hi * 16 + lo);
+    }
+    return out;
+}
+
+/// QRC 私有变体 3DES 解密 + zlib 解压 → UTF-8 明文
+static NSString *LRCQQQRCUnwrap(NSString *hex)
+{
+    if (![hex isKindOfClass:[NSString class]] || hex.length < 16) return nil;
+    NSData *ct = LRCQQHexDecode(hex);
+    if (ct.length < 8 || ct.length % 8 != 0) return nil;
+    static const qdes_byte qqKey[24] = {
+        '!', '@', '#', ')', '(', '*', '$', '%', '1', '2', '3', 'Z', 'X', 'C', '!', '@',
+        '!', '@', '#', ')', '(', 'N', 'H', 'L'};
+    qdes_byte schedule[3][16][6];
+    qdes_three_key_setup(qqKey, schedule, QDES_DECRYPT);
+    NSMutableData *pt = [NSMutableData dataWithLength:ct.length];
+    const unsigned char *cp = ct.bytes;
+    unsigned char *pp = pt.mutableBytes;
+    for (NSUInteger i = 0; i < ct.length; i += 8) {
+        qdes_byte t8[8];
+        qdes_three_crypt(cp + i, t8, schedule);
+        memcpy(pp + i, t8, 8);
+    }
+    NSMutableData *out = [NSMutableData dataWithLength:pt.length * 16];
+    uLongf outLen = out.length;
+    int rc = uncompress(out.mutableBytes, &outLen, pt.bytes, (uLongf)pt.length);
+    if (rc != Z_OK) {
+        out.length = pt.length * 32; outLen = out.length;
+        rc = uncompress(out.mutableBytes, &outLen, pt.bytes, (uLongf)pt.length);
+    }
+    if (rc != Z_OK) { LRC(@"qq qrc inflate rc=%d", rc); return nil; }
+    out.length = outLen;
+    return [[NSString alloc] initWithData:out encoding:NSUTF8StringEncoding];
+}
+
+/// 从解密后的 QRC XML 抽取逐字正文（LyricContent），剥掉头标签与假名行，保留 [起,止] 行
+static NSString *LRCQQQRCBody(NSString *plain)
+{
+    if (![plain isKindOfClass:[NSString class]] || plain.length < 20) return nil;
+    NSRegularExpression *reXml = [NSRegularExpression regularExpressionWithPattern:
+        @"LyricContent=\"(.*?)\"" options:NSRegularExpressionDotMatchesLineSeparators error:NULL];
+    NSTextCheckingResult *m = [reXml firstMatchInString:plain options:0 range:NSMakeRange(0, plain.length)];
+    if (!m) return nil;
+    NSString *body = [plain substringWithRange:[m rangeAtIndex:1]];
+    body = [body stringByReplacingOccurrencesOfString:@"&amp;" withString:@"&"];
+    body = [body stringByReplacingOccurrencesOfString:@"&lt;" withString:@"<"];
+    body = [body stringByReplacingOccurrencesOfString:@"&gt;" withString:@">"];
+    body = [body stringByReplacingOccurrencesOfString:@"&quot;" withString:@"\""];
+    body = [body stringByReplacingOccurrencesOfString:@"&#39;" withString:@"'"];
+    body = [body stringByReplacingOccurrencesOfString:@"\\\"" withString:@"\""];
+    body = [body stringByReplacingOccurrencesOfString:@"\\n" withString:@"\n"];
+    NSRegularExpression *reHead = [NSRegularExpression regularExpressionWithPattern:
+        @"^\\[\\d+,\\d+\\]" options:0 error:NULL];
+    NSMutableArray *kept = [NSMutableArray array];
+    for (NSString *ln in [body componentsSeparatedByString:@"\n"]) {
+        if (![reHead firstMatchInString:ln options:0 range:NSMakeRange(0, ln.length)]) continue;
+        [kept addObject:ln];
+    }
+    return kept.count ? [kept componentsJoinedByString:@"\n"] : nil;
+}
+
+/// QQ 备用端点：先由 songmid 解析数字 musicid，再走桌面端 lyric_download 接口；
+/// 返回字典 @{ @"aux": 译文字典, @"lyric": 解密后的 QRC 逐字正文(可能为 nil) }。
+static void LRCQQFetchBackup(NSString *mid, void(^done)(NSDictionary *backup))
+{
+    if (!mid.length) { done(@{ @"aux": @{} }); return; }
+    NSString *sidUrl = [NSString stringWithFormat:
+        @"https://c.y.qq.com/v8/fcg-bin/fcg_play_single_song.fcg?songmid=%@&tpl=yqq_song_detail&format=jsonp&callback=cb&g_tk=5381&loginUin=0&hostUin=0&outCharset=utf-8&notice=0&platform=yqq&needNewCode=0", mid];
+    LRCRequestH(sidUrl, @"https://c.y.qq.com/", LRCSafariUA, ^(NSData *d, NSInteger c, NSString *e) {
+        NSString *sid = nil;
+        if (d.length) {
+            NSString *raw = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+            if ([raw hasPrefix:@"cb("] && raw.length >= 4) {
+                raw = [raw substringWithRange:NSMakeRange(3, raw.length - 4)];
+            }
+            NSDictionary *j = [NSJSONSerialization JSONObjectWithData:[raw dataUsingEncoding:NSUTF8StringEncoding] options:0 error:NULL];
+            NSArray *data = j[@"data"];
+            if ([data isKindOfClass:[NSArray class]] && data.count > 0) {
+                id idv = data[0][@"id"];
+                if ([idv isKindOfClass:[NSNumber class]] || [idv isKindOfClass:[NSString class]]) sid = [idv description];
+            }
+        }
+        if (!sid.length) { LRC(@"qq 备用：解析 musicid 失败"); done(@{ @"aux": @{} }); return; }
+        NSString *body = [NSString stringWithFormat:@"version=15&miniversion=82&lrctype=4&musicid=%@", sid];
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:
+            [NSURL URLWithString:@"https://c.y.qq.com/qqmusic/fcgi-bin/lyric_download.fcg"]];
+        req.HTTPMethod = @"POST";
+        req.timeoutInterval = 8;
+        [req setValue:@"application/x-www-form-urlencoded" forHTTPHeaderField:@"Content-Type"];
+        [req setValue:@"https://c.y.qq.com/" forHTTPHeaderField:@"Referer"];
+        [req setValue:LRCSafariUA forHTTPHeaderField:@"User-Agent"];
+        req.HTTPBody = [body dataUsingEncoding:NSUTF8StringEncoding];
+        LRCQSExec(req, ^(NSData *d2, NSInteger c2, NSString *e2) {
+            NSMutableDictionary *auxTr = [NSMutableDictionary dictionary];
+            NSString *qrcBody = nil;
+            if (d2.length) {
+                NSString *xml = [[NSString alloc] initWithData:d2 encoding:NSUTF8StringEncoding];
+                NSRegularExpression *reTs = [NSRegularExpression regularExpressionWithPattern:
+                    @"<contentts[^>]*><!\\[CDATA\\[(.*?)\\]\\]></contentts>"
+                    options:NSRegularExpressionDotMatchesLineSeparators error:NULL];
+                NSTextCheckingResult *mt = [reTs firstMatchInString:xml options:0 range:NSMakeRange(0, xml.length)];
+                if (mt) {
+                    NSString *clean = LRCQQCleanTransBody([xml substringWithRange:[mt rangeAtIndex:1]]);
+                    [auxTr addEntriesFromDictionary:LRCParseAuxBody(clean)];
+                }
+                NSRegularExpression *reCt = [NSRegularExpression regularExpressionWithPattern:
+                    @"<content(?![A-Za-z])[^>]*><!\\[CDATA\\[(.*?)\\]\\]></content>"
+                    options:NSRegularExpressionDotMatchesLineSeparators error:NULL];
+                NSTextCheckingResult *mc = [reCt firstMatchInString:xml options:0 range:NSMakeRange(0, xml.length)];
+                if (mc) {
+                    NSString *plain = LRCQQQRCUnwrap([xml substringWithRange:[mc rangeAtIndex:1]]);
+                    qrcBody = LRCQQQRCBody(plain);
+                }
+            }
+            LRC(@"qq 备用 译文%lu 行 / QRC正文%@", (unsigned long)auxTr.count, qrcBody.length ? @"有" : @"无");
+            done(@{ @"aux": auxTr, @"lyric": qrcBody ?: @"" });
+        });
+    });
+}
 
 /// 拿到候选列表后：打分挑最像的一首，再取歌词（smartbox 无时长字段，时长项自动跳过）
 static void LRCQQPickAndFetch(NSArray *list, NSString *bare, NSString *alias,
@@ -1650,13 +2438,10 @@ static void LRCQQPickAndFetch(NSArray *list, NSString *bare, NSString *alias,
     NSDictionary *best = nil, *bestLoose = nil;
     double bestScore = -1, bestLooseScore = -1;
     int rejected = 0;
-    NSString *ourArtist = artist.length ? LRCArtistCore(artist) : @"";
-    NSString *bareKey = LRCNameKey(bare), *aliasKey = LRCNameKey(alias);
     for (NSDictionary *sg in list) {
         if (![sg isKindOfClass:[NSDictionary class]]) continue;
         NSString *nm = sg[@"name"];
         if (![nm isKindOfClass:[NSString class]] || nm.length == 0) continue;
-        NSString *nmKey = LRCNameKey(nm);
         NSMutableArray *singers = [NSMutableArray array];
         id sa = sg[@"singer"];
         if ([sa isKindOfClass:[NSArray class]]) {
@@ -1667,79 +2452,104 @@ static void LRCQQPickAndFetch(NSArray *list, NSString *bare, NSString *alias,
         NSString *ar = [singers componentsJoinedByString:@"/"];
         double dur = [sg[@"interval"] doubleValue];
         if (duration > 5 && dur > 5 && fabs(dur - duration) > 14) { rejected++; continue; }
-        BOOL nameExact = (bareKey.length && [nmKey isEqualToString:bareKey]) ||
-                         (aliasKey.length && [nmKey isEqualToString:aliasKey]);
-        BOOL nameHit = nameExact ||
-            (bareKey.length >= 2 && ([nmKey containsString:bareKey] || [bareKey containsString:nmKey])) ||
-            (aliasKey.length >= 2 && ([nmKey containsString:aliasKey] || [aliasKey containsString:nmKey]));
+        BOOL nameExact = NO, nameHit = NO, artistHit = NO, reject = NO;
+        double sc = LRCSongMatch(title, artist, nm, ar, dur, duration,
+                                 &nameExact, &nameHit, &artistHit, &reject);
         if (!nameHit) { rejected++; continue; }
-        BOOL artistHit = NO;
-        if (ourArtist.length) {
-            NSString *ac = LRCArtistCore(ar);
-            artistHit = (ac.length && ([ac containsString:ourArtist] || [ourArtist containsString:ac]));
-        }
         if (!artistHit && nameExact && duration > 5 && dur > 5 && fabs(dur - duration) <= 5
             && bestLooseScore < 0) {
             bestLoose = sg; bestLooseScore = 12;
             LRC(@"qq 宽松候选 %@/%@ dur=%.0f", nm, ar, dur);
         }
-        if (ourArtist.length && !artistHit && !(nameExact && duration > 5 && dur > 5 && fabs(dur - duration) <= 5)) {
-            rejected++; continue;
-        }
-        double sc = nameExact ? 10 : 5;
-        if (artistHit) sc += 8;
-        if (duration > 1 && dur > 1) {
-            double dd = fabs(dur - duration);
-            if (dd < 2) sc += 10; else if (dd < 5) sc += 6; else if (dd < 14) sc += 2;
-        }
+        if (reject) { rejected++; continue; }
         if (sc > bestScore) { bestScore = sc; best = sg; }
     }
     if ((!best || bestScore < 17) && bestLoose) { best = bestLoose; bestScore = bestLooseScore; }
     if (!best || bestScore < 12) {
-        gFetchNote = @"QQ 版本不匹配";
-        LRC(@"qq 匹配不足 score=%.0f rejected=%d，改走 LRCLIB", bestScore, rejected);
-        LRCFetchLRCLIB(title, artist, duration, attempt);
+        LRC(@"qq 匹配不足 score=%.0f rejected=%d", bestScore, rejected);
+        LRCNoLyric(@"QQ 版本不匹配");
         return;
     }
     NSString *mid = best[@"mid"];
     LRC(@"fetch#%d qq pick mid=%@ name=%@ score=%.0f", attempt, mid, best[@"name"], bestScore);
     NSString *lu = [NSString stringWithFormat:
         @"https://c.y.qq.com/lyric/fcgi-bin/fcg_query_lyric_new.fcg?songmid=%@&format=json&nobase64=1&g_tk=5381", mid];
-    LRCRequestH(lu, @"https://y.qq.com/portal/player.html", ^(NSData *d2, NSInteger c2, NSString *e2) {
+    LRCRequestH(lu, @"https://y.qq.com/portal/player.html", LRCSafariUA, ^(NSData *d2, NSInteger c2, NSString *e2) {
         if (!d2.length) {
-            gFetchNote = @"QQ 歌词接口受限";
             LRC(@"qq 歌词请求失败 code=%ld", (long)c2);
-            LRCFetchLRCLIB(title, artist, duration, attempt);
+            LRCNoLyric(@"QQ 歌词接口受限");
             return;
         }
         NSDictionary *j2 = [NSJSONSerialization JSONObjectWithData:d2 options:0 error:NULL];
-        NSString *txt = [j2 isKindOfClass:[NSDictionary class]] ? j2[@"lyric"] : nil;
-        if (![txt isKindOfClass:[NSString class]] || txt.length < 40) {
-            gFetchNote = @"QQ 无此歌歌词";
-            LRC(@"qq 歌词为空，改走 LRCLIB");
-            LRCFetchLRCLIB(title, artist, duration, attempt);
-            return;
+        NSDictionary *j2d = [j2 isKindOfClass:[NSDictionary class]] ? j2 : nil;
+        NSString *txt = j2d[@"lyric"];
+        // QQ 翻译字段名随版本可能为 trans/tlyric，逐个兜底合并
+        NSMutableDictionary *auxTr = [NSMutableDictionary dictionary];
+        for (NSString *k in @[@"trans", @"tlyric"]) {
+            id v = j2d[k];
+            if ([v isKindOfClass:[NSString class]]) [auxTr addEntriesFromDictionary:LRCParseAuxBody(v)];
         }
-        if (gTexts.count >= 2) {
-            LRC(@"已有歌词(%lu 句)，忽略 qq 结果", (unsigned long)gTexts.count);
+        BOOL hasTxt = [txt isKindOfClass:[NSString class]] && txt.length >= 40;
+
+        // 提交一段正文：isQrc=YES 走 YRC 逐字解析，否则走 LRC 解析
+        void(^commit)(NSString *body, BOOL isQrc, NSDictionary *aux) = ^(NSString *body, BOOL isQrc, NSDictionary *aux) {
+            NSMutableDictionary *at = [aux mutableCopy];
+            if (LRCShouldKeepExisting(at)) {
+                LRC(@"已有歌词(%lu 句)，忽略 qq 结果", (unsigned long)gTexts.count);
+                LRCMergeAux(at);
+                LRCSaveAuxCache(title, artist);
+                LRCForceRepushNow();
+                gFetching = 0;
+                return;
+            }
+            if (gTexts.count >= 2) LRC(@"已有歌词但缺翻译，QQ 带翻译，抢占");
+            if (LRCStaleFor(title, artist)) { LRC(@"已换歌/非本曲，丢弃旧取词(qq)"); gFetching = 0; return; }
+            NSArray<NSArray *> *snap = LRCSnapshotLyrics();
+            LRCSaveCache(title, artist, body, @"qq");
+            LRCResetLyrics();
+            gParsingOwn = 1; gOwnTag = @"qq";
+            if (isQrc) LRCTryParseYRC(body); else LRCTryParseLRC(body);
+            gParsingOwn = 0; gOwnTag = nil;
             gFetching = 0;
+            if (gTexts.count >= 2) {
+                LRCMergeAux(at);
+                LRCSaveAuxCache(title, artist);
+                LRC(@"qq 歌词已就绪(%d 句，来源=%@)立即推送", (int)gTexts.count, gLyricSource);
+                LRCForceRepushNow();
+            } else {
+                LRCRestoreSnapshot(snap);   // 新源解析失败，回滚保留原有歌词
+                LRC(@"qq 解析失败，保留原有歌词");
+                LRCNoLyric(@"QQ 歌词解析失败");
+            }
+        };
+
+        if (hasTxt) {
+            if (auxTr.count == 0) {
+                // 匿名 JSON 接口不下发译文：走桌面端 lyric_download 备用接口补翻译
+                LRCQQFetchBackup(mid, ^(NSDictionary *bk) {
+                    NSMutableDictionary *a = [auxTr mutableCopy];
+                    [a addEntriesFromDictionary:bk[@"aux"]];
+                    commit(txt, NO, a);
+                });
+            } else {
+                commit(txt, NO, auxTr);
+            }
             return;
         }
-        if (LRCStaleFor(title, artist)) { LRC(@"已换歌/非本曲，丢弃旧取词(qq)"); gFetching = 0; return; }
-        LRCSaveCache(title, artist, txt, @"qq");
-        LRCResetLyrics();
-        gParsingOwn = 1; gOwnTag = @"qq";
-        LRCTryParseLRC(txt);
-        gParsingOwn = 0; gOwnTag = nil;
-        gFetching = 0;
-        if (gTexts.count >= 2) {
-            LRC(@"qq 歌词已就绪(%d 句，来源=%@)立即推送", (int)gTexts.count, gLyricSource);
-            LRCTick();
-        } else {
-            gFetchNote = @"QQ 歌词解析失败";
-            LRC(@"qq 解析失败，改走 LRCLIB");
-            LRCFetchLRCLIB(title, artist, duration, attempt);
-        }
+
+        // JSON 无原文：走备用端点解密 QRC 兜底
+        LRC(@"qq JSON 无原文，尝试备用端点 QRC");
+        LRCQQFetchBackup(mid, ^(NSDictionary *bk) {
+            NSMutableDictionary *a = [auxTr mutableCopy];
+            [a addEntriesFromDictionary:bk[@"aux"]];
+            NSString *qrc = bk[@"lyric"];
+            if (![qrc isKindOfClass:[NSString class]] || qrc.length < 20) {
+                LRC(@"qq 备用端点也无原文");
+                LRCNoLyric(@"QQ 无此歌歌词");
+                return;
+            }
+            commit(qrc, YES, a);
+        });
     });
 }
 
@@ -1750,7 +2560,7 @@ static void LRCQQSmartbox(NSString *q, NSString *bare, NSString *alias,
     NSString *u = [NSString stringWithFormat:
         @"https://c.y.qq.com/splcloud/fcgi-bin/smartbox_new.fcg?key=%@&format=json", LRCURLEncode(q)];
     LRC(@"fetch#%d qq search \"%@\"", attempt, q);
-    LRCRequestH(u, @"https://y.qq.com/", ^(NSData *d, NSInteger code, NSString *err) {
+    LRCRequestH(u, @"https://y.qq.com/", LRCSafariUA, ^(NSData *d, NSInteger code, NSString *err) {
         NSArray *items = nil;
         if (d.length) {
             NSDictionary *j = [NSJSONSerialization JSONObjectWithData:d options:0 error:NULL];
@@ -1762,9 +2572,8 @@ static void LRCQQSmartbox(NSString *q, NSString *bare, NSString *alias,
                 LRCQQSmartbox(q2, bare, alias, title, artist, duration, attempt, NO);
                 return;
             }
-            gFetchNote = d.length ? @"QQ 未收录当前歌曲" : @"QQ 接口受限";
-            LRC(@"qq 搜索无结果 code=%ld，改走 LRCLIB", (long)code);
-            LRCFetchLRCLIB(title, artist, duration, attempt);
+            LRC(@"qq 搜索无结果 code=%ld", (long)code);
+            LRCNoLyric(d.length ? @"QQ 未收录当前歌曲" : @"QQ 接口受限");
             return;
         }
         NSMutableArray *list = [NSMutableArray array];
@@ -1792,11 +2601,366 @@ static void LRCFetchQQ(NSString *title, NSString *artist, double duration, int a
         LRCQQSmartbox(q, bare, alias, title, artist, duration, attempt, YES);
     } @catch (NSException *e) {
         LRC(@"qq exception: %@", e.reason);
-        LRCFetchLRCLIB(title, artist, duration, attempt);
+        LRCNoLyric(@"QQ 取词异常");
     }
 }
 
-/// 第三来源：LRCLIB（开放歌词库，自带逐行时间轴和时长，适合网易云缺词时兜底）
+#pragma mark - 酷狗音乐（公开搜索 / KRC 解密 / 翻译对齐）
+
+static NSData *LRCKugouXor(NSData *b)
+{
+    static const u_char key[16] = {0x40, 0x47, 0x61, 0x77, 0x5e, 0x32, 0x74, 0x47,
+                                   0x51, 0x36, 0x31, 0x2d, 0xce, 0xd2, 0x6e, 0x69};
+    if (!b.length) return [NSData data];
+    const u_char *in = b.bytes;
+    NSMutableData *o = [NSMutableData dataWithLength:b.length];
+    u_char *op = o.mutableBytes;
+    for (size_t i = 0; i < b.length; i++) op[i] = in[i] ^ key[i % 16];
+    return o;
+}
+
+static NSString *LRCKugouInflate(NSData *body)
+{
+    if (!body.length) return nil;
+    uLongf outLen = (uLongf)body.length * 4;
+    NSMutableData *out = [NSMutableData dataWithLength:outLen];
+    int rc = uncompress(out.mutableBytes, &outLen, body.bytes, (uLongf)body.length);
+    if (rc != Z_OK) {
+        // 部分词条输出比预估大，扩容再解一次
+        outLen = (uLongf)body.length * 16;
+        out = [NSMutableData dataWithLength:outLen];
+        rc = uncompress(out.mutableBytes, &outLen, body.bytes, (uLongf)body.length);
+    }
+    if (rc != Z_OK) { LRC(@"kugou inflate rc=%d", rc); return nil; }
+    out.length = outLen;
+    return [[NSString alloc] initWithData:out encoding:NSUTF8StringEncoding];
+}
+
+/// 解密酷狗 KRC：base64 → 去 4 字节 krc1 魔数 → 16 字节密钥循环 XOR → zlib 解压
+static NSString *LRCKugouDecryptKRC(NSString *b64)
+{
+    if (![b64 isKindOfClass:[NSString class]] || b64.length == 0) return nil;
+    NSData *raw = [[NSData alloc] initWithBase64EncodedString:b64 options:0];
+    if (raw.length <= 4) return nil;
+    NSData *body = [raw subdataWithRange:NSMakeRange(4, raw.length - 4)];
+    body = LRCKugouXor(body);
+    return LRCKugouInflate(body);
+}
+
+/// 解析酷狗内嵌辅助分组：type=1 为翻译，type=0 为音译（已弃用，跳过）；
+/// 每组 lyricContent 是逐行片段数组，拼成一行后返回有序行数组。
+static NSArray<NSString *> *LRCKugouTransLines(id groups)
+{
+    NSMutableArray *arr = [NSMutableArray array];
+    if (![groups isKindOfClass:[NSArray class]]) return arr;
+    id transContent = nil;
+    for (id grp in groups) {
+        if (![grp isKindOfClass:[NSDictionary class]]) continue;
+        id t = grp[@"type"];
+        int type = 0;
+        if ([t isKindOfClass:[NSNumber class]]) type = [t intValue];
+        else if ([t isKindOfClass:[NSString class]]) type = [t intValue];
+        if (type == 1) {
+            transContent = grp[@"lyricContent"];
+            break;
+        }
+    }
+    if (![transContent isKindOfClass:[NSArray class]]) return arr;
+    for (id lineFrag in transContent) {
+        if (![lineFrag isKindOfClass:[NSArray class]]) continue;
+        NSMutableString *line = [NSMutableString string];
+        for (id frag in lineFrag) { if ([frag isKindOfClass:[NSString class]]) [line appendString:frag]; }
+        [arr addObject:line];
+    }
+    return arr;
+}
+
+/// 把解密后的 KRC 明文转成标准 LRC，并按行对齐翻译(content 中 type=1 分组)辅助时间轴
+static NSDictionary *LRCKugouParse(NSString *plain)
+{
+    NSMutableString *lrc = [NSMutableString string];
+    NSMutableArray *times = [NSMutableArray array];
+    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:
+        @"^\\[(\\d+),(\\d+)\\]" options:0 error:NULL];
+    NSString *langB64 = nil;
+    for (NSString *ln in [plain componentsSeparatedByString:@"\n"]) {
+        if (ln.length == 0) continue;
+        NSTextCheckingResult *m = [re firstMatchInString:ln options:0 range:NSMakeRange(0, ln.length)];
+        if (!m) {
+            if ([ln hasPrefix:@"[language:"] && ln.length > 11) {
+                langB64 = [ln substringWithRange:NSMakeRange(11, ln.length - 12)];
+            }
+            continue;
+        }
+        long long ms = [[ln substringWithRange:[m rangeAtIndex:1]] longLongValue];
+        NSString *rest = [ln substringFromIndex:m.range.length];
+        NSString *txt = LRCCleanText(LRCStripTags(rest));
+        if (!txt.length) continue;
+        double t = ms / 1000.0;
+        int mm = (int)(t / 60), ss = (int)fmod(t, 60), cs = (int)round(fmod(t, 1) * 100);
+        [lrc appendFormat:@"[%02d:%02d.%02d]%@\n", mm, ss, cs, txt];
+        [times addObject:@(t)];
+    }
+    NSArray<NSString *> *transLines = @[];
+    if (langB64.length) {
+        NSData *jd = [[NSData alloc] initWithBase64EncodedString:langB64 options:0];
+        NSDictionary *j = jd ? [NSJSONSerialization JSONObjectWithData:jd options:0 error:NULL] : nil;
+        if ([j isKindOfClass:[NSDictionary class]]) {
+            transLines = LRCKugouTransLines(j[@"content"]);
+        }
+    }
+    NSMutableDictionary *auxTr = [NSMutableDictionary dictionary];
+    for (NSUInteger i = 0; i < times.count; i++) {
+        double t = [times[i] doubleValue];
+        if (i < transLines.count && transLines[i].length) auxTr[@(t)] = transLines[i];
+    }
+    return @{ @"lrc": lrc, @"auxTr": auxTr };
+}
+
+static void LRCKugouCommit(NSDictionary *parsed, NSString *title, NSString *artist, double duration)
+{
+    NSString *lrc = parsed[@"lrc"];
+    NSDictionary *auxTr = parsed[@"auxTr"];
+    if (![lrc isKindOfClass:[NSString class]] || lrc.length < 40) {
+        gFetchNote = @"酷狗 无此歌歌词";
+        LRC(@"kugou 正文为空");
+        gFetching = 0;
+        return;
+    }
+    if (LRCShouldKeepExisting(auxTr)) {
+        LRC(@"已有歌词(%lu 句)，忽略 kugou 结果", (unsigned long)gTexts.count);
+        LRCMergeAux(auxTr);
+        LRCSaveAuxCache(title, artist);
+        LRCForceRepushNow();
+        gFetching = 0;
+        return;
+    }
+    if (gTexts.count >= 2) LRC(@"已有歌词但缺翻译，酷狗 带翻译，抢占");
+    if (LRCStaleFor(title, artist)) { LRC(@"已换歌/非本曲，丢弃旧取词(kugou)"); gFetching = 0; return; }
+    NSArray<NSArray *> *snap = LRCSnapshotLyrics();
+    LRCSaveCache(title, artist, lrc, @"kugou");
+    LRCResetLyrics();
+    gParsingOwn = 1; gOwnTag = @"kugou";
+    LRCTryParseLRC(lrc);
+    gParsingOwn = 0; gOwnTag = nil;
+    gFetching = 0;
+    if (gTexts.count >= 2) {
+        LRCMergeAux(auxTr);
+        LRCSaveAuxCache(title, artist);
+        LRC(@"kugou 歌词已就绪(%d 句，来源=%@)立即推送", (int)gTexts.count, gLyricSource);
+        LRCForceRepushNow();
+    } else {
+        LRCRestoreSnapshot(snap);   // 新源解析失败，回滚保留原有歌词
+        gFetchNote = @"酷狗 歌词解析失败";
+        LRC(@"kugou 解析失败，保留原有歌词");
+    }
+}
+
+static void LRCKugouDownload(NSString *cid, NSString *accesskey, NSString *title,
+                              NSString *artist, double duration)
+{
+    NSString *du = [NSString stringWithFormat:
+        @"https://lyrics.kugou.com/download?accesskey=%@&charset=utf8&client=pc&fmt=krc&id=%@&ver=1",
+        accesskey, cid];
+    LRCRequest(du, ^(NSData *d, NSInteger code, NSString *err) {
+        if (!d.length) { gFetchNote = @"酷狗 歌词接口受限"; LRC(@"kugou 下载失败 code=%ld", (long)code); gFetching = 0; return; }
+        NSDictionary *j = [NSJSONSerialization JSONObjectWithData:d options:0 error:NULL];
+        NSString *b64 = [j isKindOfClass:[NSDictionary class]] ? j[@"content"] : nil;
+        NSString *plain = LRCKugouDecryptKRC(b64);
+        if (!plain.length) { gFetchNote = @"酷狗 歌词解密失败"; LRC(@"kugou 解密为空"); gFetching = 0; return; }
+        LRCKugouCommit(LRCKugouParse(plain), title, artist, duration);
+    });
+}
+
+static void LRCKugouCandidate(NSArray *list, NSString *title, NSString *artist, double duration)
+{
+    NSDictionary *pick = nil;
+    for (NSDictionary *it in list) {
+        if (![it isKindOfClass:[NSDictionary class]]) continue;
+        NSString *song = it[@"song"] ?: it[@"SongName"];
+        NSString *singer = it[@"singer"] ?: it[@"SingerName"];
+        double dd = [it[@"duration"] doubleValue] / 1000.0;
+        BOOL nameExact = NO, nameHit = NO, artistHit = NO, reject = NO;
+        LRCSongMatch(title, artist, song, singer, dd, duration,
+                     &nameExact, &nameHit, &artistHit, &reject);
+        if (!(nameHit || artistHit) || reject) continue;
+        if (dd > 1 && fabs(dd - duration) > 8) continue;
+        pick = it; break;
+    }
+    if (!pick) pick = list.firstObject;
+    if (!pick) { gFetchNote = @"酷狗 未收录当前歌曲"; gFetching = 0; return; }
+    NSString *cid = pick[@"id"], *key = pick[@"accesskey"];
+    if (![cid isKindOfClass:[NSString class]] || cid.length == 0 || ![key isKindOfClass:[NSString class]] || key.length == 0) {
+        gFetchNote = @"酷狗 歌词候选无效"; gFetching = 0; return;
+    }
+    LRCKugouDownload(cid, key, title, artist, duration);
+}
+
+static void LRCFetchKugou(NSString *title, NSString *artist, double duration, int attempt)
+{
+    @try {
+        NSString *u = [NSString stringWithFormat:
+            @"https://songsearch.kugou.com/song_search_v2?keyword=%@&page=1&pagesize=10&userid=-1&client=pc&format=json",
+            LRCURLEncode([NSString stringWithFormat:@"%@ %@", LRCBareTitle(title), artist ?: @""])];
+        LRC(@"fetch#%d kugou search \"%@ - %@\"", attempt, title, artist);
+        LRCRequest(u, ^(NSData *d, NSInteger code, NSString *err) {
+            gFetching = 0;
+            NSDictionary *j = (code == 200 && d.length) ? [NSJSONSerialization JSONObjectWithData:d options:0 error:NULL] : nil;
+            NSDictionary *data = [j isKindOfClass:[NSDictionary class]] ? j[@"data"] : nil;
+            NSArray *lists = [data isKindOfClass:[NSDictionary class]] ? data[@"lists"] : nil;
+            if (![lists isKindOfClass:[NSArray class]] || lists.count == 0) {
+                gFetchNote = @"酷狗 未收录当前歌曲";
+                LRC(@"kugou 搜索为空 code=%ld", (long)code);
+                return;
+            }
+            // 候选列表打分：歌名命中 + 歌手命中 + 时长接近，挑最像的一首
+            NSDictionary *best = nil;
+            double bestScore = -1;
+            for (NSDictionary *sg in lists) {
+                if (![sg isKindOfClass:[NSDictionary class]]) continue;
+                NSString *nm = sg[@"SongName"], *ar = sg[@"SingerName"];
+                double dur = [sg[@"Duration"] doubleValue];
+                BOOL nameExact = NO, nameHit = NO, artistHit = NO, reject = NO;
+                double sc = LRCSongMatch(title, artist, nm, ar, dur, duration,
+                                         &nameExact, &nameHit, &artistHit, &reject);
+                if (reject) continue;
+                if (sc > bestScore) { bestScore = sc; best = sg; }
+            }
+            if (!best) { gFetchNote = @"酷狗 版本不匹配"; LRC(@"kugou 匹配不足 score=%.0f", bestScore); gFetching = 0; return; }
+            NSString *hash = best[@"FileHash"];
+            long long ms = (long long)round(duration * 1000.0);
+            NSString *cu = [NSString stringWithFormat:
+                @"https://lyrics.kugou.com/search?client=pc&duration=%lld&hash=%@&man=yes&ver=1", ms, hash ?: @""];
+            LRCRequest(cu, ^(NSData *d2, NSInteger c2, NSString *e2) {
+                if (!d2.length) { gFetchNote = @"酷狗 歌词接口受限"; LRC(@"kugou 候选失败 code=%ld", (long)c2); gFetching = 0; return; }
+                NSDictionary *j2 = [NSJSONSerialization JSONObjectWithData:d2 options:0 error:NULL];
+                NSArray *cand = [j2 isKindOfClass:[NSDictionary class]] ? j2[@"candidates"] : nil;
+                // 候选也可能嵌套在 data.candidates 下（部分响应）
+                if (![cand isKindOfClass:[NSArray class]] && [j2[@"data"] isKindOfClass:[NSDictionary class]])
+                    cand = j2[@"data"][@"candidates"];
+                if (![cand isKindOfClass:[NSArray class]] || cand.count == 0) {
+                    gFetchNote = @"酷狗 无逐句歌词"; LRC(@"kugou candidates 为空"); gFetching = 0; return;
+                }
+                LRCKugouCandidate(cand, title, artist, duration);
+            });
+        });
+    } @catch (NSException *e) { LRC(@"kugou exception: %@", e.reason); gFetching = 0; }
+}
+
+#pragma mark - 波点音乐（酷我后端：公开搜索 r.s → mlyric lrcx 逐字歌词）
+
+/// 从 r.s 单条记录里取字段（响应是 JS 对象字面量，非严格 JSON，按正则抽取）
+/// 解析新后端 bd-api /api/search/music/list 的 data.resultList[]：
+/// 每条含 id(rid)、name(歌名)、artist(歌手)、duration(秒)。
+static NSArray *LRCBodianParseSearch(NSString *body)
+{
+    NSMutableArray *out = [NSMutableArray array];
+    if (!body.length) return out;
+    NSDictionary *j = [NSJSONSerialization JSONObjectWithData:[body dataUsingEncoding:NSUTF8StringEncoding]
+                                                       options:0 error:NULL];
+    if (![j isKindOfClass:[NSDictionary class]]) return out;
+    NSDictionary *data = [j[@"data"] isKindOfClass:[NSDictionary class]] ? j[@"data"] : nil;
+    NSArray *list = [data[@"resultList"] isKindOfClass:[NSArray class]] ? data[@"resultList"] : nil;
+    for (NSDictionary *it in list) {
+        if (![it isKindOfClass:[NSDictionary class]]) continue;
+        NSString *rid = [it[@"id"] description];
+        if (!rid.length || [rid isEqualToString:@"<null>"]) continue;
+        NSString *nm = it[@"name"] ?: it[@"songName"];
+        NSString *ar = it[@"artist"];
+        double dur = [it[@"duration"] doubleValue];
+        [out addObject:@{ @"rid": rid, @"name": nm ?: @"", @"artist": ar ?: @"", @"duration": @(dur) }];
+    }
+    return out;
+}
+
+static void LRCBodianCommit(NSString *lrc, NSString *title, NSString *artist, double duration)
+{
+    if (![lrc isKindOfClass:[NSString class]] || lrc.length < 40) {
+        gFetchNote = @"波点 无此歌歌词";
+        LRC(@"bodian 正文为空");
+        gFetching = 0;
+        return;
+    }
+    NSDictionary *auxTr = @{};
+    if (LRCShouldKeepExisting(auxTr)) {
+        LRC(@"已有歌词(%lu 句)，忽略 bodian 结果", (unsigned long)gTexts.count);
+        LRCMergeAux(auxTr);
+        LRCSaveAuxCache(title, artist);
+        gFetching = 0;
+        return;
+    }
+    if (LRCStaleFor(title, artist)) { LRC(@"已换歌/非本曲，丢弃旧取词(bodian)"); gFetching = 0; return; }
+    NSArray<NSArray *> *snap = LRCSnapshotLyrics();
+    LRCSaveCache(title, artist, lrc, @"bodian");
+    LRCResetLyrics();
+    gParsingOwn = 1; gOwnTag = @"bodian";
+    LRCTryParseLRC(lrc);
+    gParsingOwn = 0; gOwnTag = nil;
+    gFetching = 0;
+    if (gTexts.count >= 2) {
+        LRCMergeAux(auxTr);
+        LRCSaveAuxCache(title, artist);
+        LRC(@"bodian 歌词已就绪(%d 句，来源=%@)立即推送", (int)gTexts.count, gLyricSource);
+        LRCForceRepushNow();
+    } else {
+        LRCRestoreSnapshot(snap);   // 新源解析失败，回滚保留原有歌词
+        gFetchNote = @"波点 歌词解析失败";
+        LRC(@"bodian 解析失败，保留原有歌词");
+    }
+}
+
+static void LRCFetchBodian(NSString *title, NSString *artist, double duration, int attempt)
+{
+    @try {
+        NSString *kw = [NSString stringWithFormat:@"%@ %@", LRCBareTitle(title), artist ?: @""];
+        // 新后端 bd-api（旧 search.kuwo.cn/r.s 对日韩/外文曲库命中很弱，几乎全部拒配）
+        NSString *u = [NSString stringWithFormat:
+            @"https://bd-api.kuwo.cn/api/search/music/list?keyword=%@&correct=1&pn=1&rn=20&uid=-1&token=",
+            LRCURLEncode(kw)];
+        LRC(@"fetch#%d bodian search \"%@ - %@\"", attempt, title, artist);
+        LRCRequestBodian(u, ^(NSData *d, NSInteger code, NSString *err) {
+            gFetching = 0;
+            if (!d.length) { gFetchNote = @"波点 未收录当前歌曲"; LRC(@"bodian 搜索为空 code=%ld", (long)code); return; }
+            NSString *body = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+            NSArray *cands = LRCBodianParseSearch(body);
+            NSDictionary *best = nil;
+            double bestScore = -1;
+            for (NSDictionary *sg in cands) {
+                NSString *nm = sg[@"name"], *ar = sg[@"artist"];
+                double dur = [sg[@"duration"] doubleValue];
+                BOOL nameExact = NO, nameHit = NO, artistHit = NO, reject = NO;
+                double sc = LRCSongMatch(title, artist, nm, ar, dur, duration,
+                                         &nameExact, &nameHit, &artistHit, &reject);
+                if (reject) continue;
+                if (sc > bestScore) { bestScore = sc; best = sg; }
+            }
+            if (!best) { gFetchNote = @"波点 版本不匹配"; LRC(@"bodian 匹配不足 score=%.0f", bestScore); return; }
+            NSString *rid = best[@"rid"];
+            NSString *q = [NSString stringWithFormat:
+                @"type=lyric&req=2&lrcx=1&rid=%@&songname=&artist=&corp=kuwo&fromchannel=bodian", rid];
+            NSString *q64 = [[q dataUsingEncoding:NSUTF8StringEncoding] base64EncodedStringWithOptions:0];
+            NSString *lu = [NSString stringWithFormat:@"https://mlyric.kuwo.cn/mobi.s?f=bodian&q=%@", q64];
+            LRCRequestH(lu, @"https://mlyric.kuwo.cn/", @"Dart/3.3 (dart:io)", ^(NSData *d2, NSInteger c2, NSString *e2) {
+                if (!d2.length) { gFetchNote = @"波点 歌词接口受限"; LRC(@"bodian 歌词失败 code=%ld", (long)c2); gFetching = 0; return; }
+                NSDictionary *j2 = [NSJSONSerialization JSONObjectWithData:d2 options:0 error:NULL];
+                NSDictionary *data = [j2 isKindOfClass:[NSDictionary class]] ? j2[@"data"] : nil;
+                NSString *b64 = [data isKindOfClass:[NSDictionary class]] ? data[@"content"] : nil;
+                if (![b64 isKindOfClass:[NSString class]] || b64.length < 10) {
+                    gFetchNote = @"波点 无此歌歌词";
+                    LRC(@"bodian content 为空");
+                    gFetching = 0;
+                    return;
+                }
+                NSData *raw = [[NSData alloc] initWithBase64EncodedString:b64 options:0];
+                NSString *lrc = [[NSString alloc] initWithData:raw encoding:NSUTF8StringEncoding];
+                LRCBodianCommit(lrc, title, artist, duration);
+            });
+        });
+    } @catch (NSException *e) { LRC(@"bodian exception: %@", e.reason); gFetching = 0; }
+}
+
+#pragma mark - LRCLIB（开放歌词库，逐句时间轴兜底）
+
 static void LRCFetchLRCLIBQuery(NSString *query, NSString *title, NSString *artist,
                                 double duration, int attempt, BOOL allowAlias);
 
@@ -1879,8 +3043,8 @@ static void LRCFetchLRCLIBQuery(NSString *query, NSString *title, NSString *arti
                 return;
             }
             NSString *syn = best[@"syncedLyrics"];
-            if (gTexts.count >= 2) { LRC(@"已有歌词，忽略 lrclib 结果"); return; }
-            if (LRCStaleFor(title, artist)) { LRC(@"已换歌/非本曲，丢弃旧取词(lrclib)"); return; }
+            if (gTexts.count >= 2 && gWinnerOwn) { LRC(@"已有歌词，忽略 lrclib 结果"); return; }
+            if (LRCStaleFor(title, artist)) { LRC(@"已换歌，丢弃旧取词(lrclib)"); return; }
             LRCSaveCache(title, artist, syn, @"lrclib");
             LRCResetLyrics();
             gParsingOwn = 1; gOwnTag = @"lrclib";
@@ -1889,7 +3053,7 @@ static void LRCFetchLRCLIBQuery(NSString *query, NSString *title, NSString *arti
             if (gTexts.count >= 2) {
                 LRC(@"lrclib 歌词已就绪(%d 句，%@@%.0fs)，立即推送",
                     (int)gTexts.count, best[@"trackName"], [best[@"duration"] doubleValue]);
-                LRCTick();
+                LRCForceRepushNow();
             } else {
                 gFetchNote = @"LRCLIB 歌词解析失败";
                 LRC(@"lrclib 解析失败");
@@ -1936,31 +3100,17 @@ static NSArray *LRCTTMLPairs(NSString *xml)
     NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:
         @"<p\\b[^>]*\\bbegin=\"([^\"]+)\"[^>]*>(.*?)</p>"
         options:NSRegularExpressionDotMatchesLineSeparators error:NULL];
-    NSRegularExpression *roleRe = [NSRegularExpression regularExpressionWithPattern:
-        @"<span\\b[^>]*ttm:role=\"x-[^\"]*\"[^>]*>.*?</span>"
-        options:NSRegularExpressionDotMatchesLineSeparators error:NULL];
     if (!re) return @[];
     NSArray *ms = [re matchesInString:xml options:0 range:NSMakeRange(0, xml.length)];
     NSMutableArray *pairs = [NSMutableArray array];
     for (NSTextCheckingResult *m in ms) {
         NSString *beg = [xml substringWithRange:[m rangeAtIndex:1]];
         NSString *inner = [xml substringWithRange:[m rangeAtIndex:2]];
-        inner = [roleRe stringByReplacingMatchesInString:inner options:0
-                                                   range:NSMakeRange(0, inner.length) withTemplate:@""];
-        inner = [inner stringByReplacingOccurrencesOfString:@"<[^>]+>" withString:@""
-                                                    options:NSRegularExpressionSearch
-                                                      range:NSMakeRange(0, inner.length)];
-        inner = [inner stringByReplacingOccurrencesOfString:@"&amp;" withString:@"&"];
-        inner = [inner stringByReplacingOccurrencesOfString:@"&lt;" withString:@"<"];
-        inner = [inner stringByReplacingOccurrencesOfString:@"&gt;" withString:@">"];
-        inner = [inner stringByReplacingOccurrencesOfString:@"&quot;" withString:@"\""];
-        inner = [inner stringByReplacingOccurrencesOfString:@"&#39;" withString:@"'"];
-        inner = [inner stringByReplacingOccurrencesOfString:@"&apos;" withString:@"'"];
-        inner = [inner stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if (inner.length == 0) continue;
+        NSArray<NSString *> *parts = LRCTTMLSplit(inner);
+        if (parts[0].length == 0) continue;
         double t = LRCTTMLTime(beg);
         if (t < 0) continue;
-        [pairs addObject:@[@(t), inner]];
+        [pairs addObject:@[@(t), parts[0], @(0), parts[1]]];
     }
     return pairs;
 }
@@ -2028,8 +3178,8 @@ static void LRCFetchAMLL(NSString *title, NSString *artist, double duration, int
                 LRC(@"amll ttml 下载失败 code=%ld", (long)code);
                 return;
             }
-            if (gTexts.count >= 2) { LRC(@"已有歌词，忽略 amll 结果"); return; }
-            if (LRCStaleFor(title, artist)) { LRC(@"已换歌/非本曲，丢弃旧取词(amll)"); return; }
+            if (gTexts.count >= 2 && gWinnerOwn) { LRC(@"已有歌词，忽略 amll 结果"); return; }
+            if (LRCStaleFor(title, artist)) { LRC(@"已换歌，丢弃旧取词(amll)"); return; }
             NSString *xml = [[NSString alloc] initWithData:td encoding:NSUTF8StringEncoding];
             NSArray *pairs = LRCTTMLPairs(xml);
             if (pairs.count < 2) {
@@ -2050,10 +3200,275 @@ static void LRCFetchAMLL(NSString *title, NSString *artist, double duration, int
             gParsingOwn = 0; gOwnTag = nil;
             if (gTexts.count >= 2) {
                 LRC(@"amll 歌词已就绪(%d 句，来源=amll/ttml)，立即推送", (int)gTexts.count);
-                LRCTick();
+                LRCForceRepushNow();
             }
         });
     });
+}
+
+#pragma mark - 汽水音乐（公开签名器换取 X-Helios/X-Medusa，SEO 取词 + 翻译对齐）
+
+static NSString *const LRCQS_PC = @"https://api.qishui.com";
+static NSString *const LRCQS_APP = @"https://beta-luna.douyin.com";
+static NSString *const LRCQS_SIGNER = @"http://103.236.75.83:8899/sign";
+static NSString *const LRCQS_TOKEN = @"b356ad402bc31ee9e5a99cfdbf41eaa39961a562251c3359";
+static NSString *const LRCQS_UA = @"LunaPC/3.3.0(359450208)";
+static NSString *const LRCQS_BROWSER_UA = @"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+
+static void LRCFetchQishui(NSString *title, NSString *artist, double duration, int attempt);
+
+static void LRCQSExec(NSMutableURLRequest *req, void (^done)(NSData *d, NSInteger code, NSString *err))
+{
+    @try {
+        __block id bgTok = nil;
+        Class appCls = NSClassFromString(@"UIApplication");
+        id app = appCls ? [appCls performSelector:@selector(sharedApplication)] : nil;
+        if (app && [app respondsToSelector:@selector(beginBackgroundTaskWithExpirationHandler:)]) {
+            void (^exp)(void) = ^{};
+            SEL bs = NSSelectorFromString(@"beginBackgroundTaskWithExpirationHandler:");
+            NSMethodSignature *sig = [appCls instanceMethodSignatureForSelector:bs];
+            if (sig) {
+                NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+                [inv setTarget:app]; [inv setSelector:bs]; [inv setArgument:&exp atIndex:2]; [inv invoke];
+                NSUInteger t = 0; [inv getReturnValue:&t];
+                if (t != 0 && t != NSUIntegerMax) bgTok = @(t);
+            }
+        }
+        void (^endBg)(void) = ^{
+            if (!bgTok) return;
+            SEL es = NSSelectorFromString(@"endBackgroundTask:");
+            NSUInteger t = (NSUInteger)[bgTok unsignedLongLongValue];
+            NSMethodSignature *sig = [appCls instanceMethodSignatureForSelector:es];
+            if (sig) {
+                NSInvocation *inv = [NSInvocation invocationWithMethodSignature:sig];
+                [inv setTarget:app]; [inv setSelector:es]; [inv setArgument:&t atIndex:2]; [inv invoke];
+            }
+            bgTok = nil;
+        };
+        NSURLSession *ss = [NSURLSession sharedSession];
+        SEL sel = NSSelectorFromString(@"dataTaskWithRequest:completionHandler:");
+        void (^cb)(NSData *, NSURLResponse *, NSError *) = ^(NSData *d, NSURLResponse *r, NSError *e) {
+            @try { endBg(); } @catch (NSException *x) {}
+            NSInteger code = -1;
+            if ([r isKindOfClass:[NSHTTPURLResponse class]]) code = [(NSHTTPURLResponse *)r statusCode];
+            @try {
+                int prev = gParsingOwn; gParsingOwn = 1;
+                done(d, code, e ? e.localizedDescription : nil);
+                gParsingOwn = prev;
+            } @catch (NSException *ex) { LRC(@"qs exec exception: %@", ex.reason); }
+        };
+        NSURLSessionDataTask *task = gOrigReqBlock ? gOrigReqBlock(ss, sel, req, cb)
+                                                   : [ss dataTaskWithRequest:req completionHandler:cb];
+        [task resume];
+    } @catch (NSException *e) { done(nil, -1, e.reason); }
+}
+
+static NSString *LRCQSQuery(NSDictionary *params)
+{
+    NSMutableArray *parts = [NSMutableArray array];
+    for (NSString *k in params) {
+        [parts addObject:[NSString stringWithFormat:@"%@=%@", LRCURLEncode(k),
+                          LRCURLEncode([params[k] description])]];
+    }
+    return [parts componentsJoinedByString:@"&"];
+}
+
+/// 调公开签名器：返回要附加到汽水请求的签名头（X-Helios / X-Medusa，以及可能的 msToken/a_bogus）
+static void LRCQSSign(NSString *url, NSString *method, NSString *body, NSDictionary *headers,
+                      void (^done)(NSDictionary *signedHeaders))
+{
+    @try {
+        long long ts = (long long)([[NSDate date] timeIntervalSince1970] * 1000);
+        NSDictionary *payload = @{ @"url": url, @"method": method, @"body": body ?: @"",
+                                   @"headers": headers ?: @{}, @"ts_ms": @(ts) };
+        NSData *bodyData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:NULL];
+        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:LRCQS_SIGNER]];
+        req.HTTPMethod = @"POST";
+        req.timeoutInterval = 10;
+        [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+        [req setValue:[@"Bearer " stringByAppendingString:LRCQS_TOKEN] forHTTPHeaderField:@"Authorization"];
+        req.HTTPBody = bodyData;
+        LRCQSExec(req, ^(NSData *d, NSInteger code, NSString *err) {
+            NSMutableDictionary *out = [NSMutableDictionary dictionary];
+            NSDictionary *sig = (code == 200 && d.length) ? [NSJSONSerialization JSONObjectWithData:d options:0 error:NULL] : nil;
+            if ([sig isKindOfClass:[NSDictionary class]] && sig[@"ok"]) {
+                NSDictionary *hd = [sig[@"headers"] isKindOfClass:[NSDictionary class]] ? sig[@"headers"] : nil;
+                if (hd) [out addEntriesFromDictionary:hd];
+                for (NSString *k in @[@"ms_token", @"a_bogus"]) {
+                    id v = sig[k];
+                    if ([v isKindOfClass:[NSString class]] && [(NSString *)v length]) out[k] = v;
+                }
+            }
+            done(out);
+        });
+    } @catch (NSException *e) { done(@{}); }
+}
+
+static NSDictionary *LRCQSTrack(NSDictionary *resource)
+{
+    NSDictionary *entity = [resource[@"entity"] isKindOfClass:[NSDictionary class]] ? resource[@"entity"] : resource;
+    NSDictionary *tw = [entity[@"track_wrapper"] isKindOfClass:[NSDictionary class]] ? entity[@"track_wrapper"] : nil;
+    if (tw && [tw[@"track"] isKindOfClass:[NSDictionary class]]) return tw[@"track"];
+    if ([entity[@"track"] isKindOfClass:[NSDictionary class]]) return entity[@"track"];
+    return entity;
+}
+
+/// 汽水 KRC 逐字词转标准 LRC；正文本身已是 LRC 时原样返回
+static NSString *LRCQSConvertKRC(NSString *content)
+{
+    if (![content isKindOfClass:[NSString class]] || content.length == 0) return @"";
+    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:
+        @"^\\[(\\d+),(\\d+)\\]" options:0 error:NULL];
+    NSMutableString *lrc = [NSMutableString string];
+    BOOL krc = NO;
+    for (NSString *ln in [content componentsSeparatedByString:@"\n"]) {
+        NSTextCheckingResult *m = [re firstMatchInString:ln options:0 range:NSMakeRange(0, ln.length)];
+        if (!m) continue;
+        krc = YES;
+        long long ms = [[ln substringWithRange:[m rangeAtIndex:1]] longLongValue];
+        NSString *rest = [ln substringFromIndex:m.range.length];
+        NSString *txt = LRCCleanText(LRCStripTags(rest));
+        if (!txt.length) continue;
+        double t = ms / 1000.0;
+        int mm = (int)(t / 60), ss = (int)fmod(t, 60), cs = (int)round(fmod(t, 1) * 100);
+        [lrc appendFormat:@"[%02d:%02d.%02d]%@\n", mm, ss, cs, txt];
+    }
+    return krc ? lrc : content;
+}
+
+static void LRCQSCommit(NSString *main, NSDictionary *auxTr,
+                         NSString *title, NSString *artist)
+{
+    if (![main isKindOfClass:[NSString class]] || main.length < 40) {
+        gFetchNote = @"汽水 无此歌歌词";
+        LRC(@"qishui 正文为空"); gFetching = 0; return;
+    }
+    if (LRCShouldKeepExisting(auxTr)) {
+        LRC(@"已有歌词(%lu 句)，忽略 qishui 结果", (unsigned long)gTexts.count);
+        LRCMergeAux(auxTr);
+        LRCSaveAuxCache(title, artist);
+        LRCForceRepushNow();
+        gFetching = 0; return;
+    }
+    if (gTexts.count >= 2) LRC(@"已有歌词但缺翻译，汽水 带翻译，抢占");
+    if (LRCStaleFor(title, artist)) { LRC(@"已换歌/非本曲，丢弃旧取词(qishui)"); gFetching = 0; return; }
+    NSArray<NSArray *> *snap = LRCSnapshotLyrics();
+    LRCSaveCache(title, artist, main, @"qishui");
+    LRCResetLyrics();
+    gParsingOwn = 1; gOwnTag = @"qishui";
+    LRCTryParseLRC(main);
+    gParsingOwn = 0; gOwnTag = nil;
+    gFetching = 0;
+    if (gTexts.count >= 2) {
+        LRCMergeAux(auxTr);
+        LRCSaveAuxCache(title, artist);
+        LRC(@"qishui 歌词已就绪(%d 句，来源=%@)立即推送", (int)gTexts.count, gLyricSource);
+        LRCForceRepushNow();
+    } else {
+        LRCRestoreSnapshot(snap);   // 新源解析失败，回滚保留原有歌词
+        gFetchNote = @"汽水 歌词解析失败";
+        LRC(@"qishui 解析失败，保留原有歌词");
+    }
+}
+
+static void LRCQSFetchLyric(NSString *tid, NSString *title, NSString *artist, double duration)
+{
+    NSString *u = [NSString stringWithFormat:@"%@/luna/h5/seo_track?track_id=%@&device_platform=web",
+                   LRCQS_APP, tid];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:u]];
+    req.timeoutInterval = 12;
+    [req setValue:LRCQS_BROWSER_UA forHTTPHeaderField:@"User-Agent"];
+    [req setValue:LRCQS_APP forHTTPHeaderField:@"Referer"];
+    LRCQSExec(req, ^(NSData *d, NSInteger code, NSString *err) {
+        if (!d.length) { gFetchNote = @"汽水 歌词接口受限"; LRC(@"qishui seo 失败 code=%ld", (long)code); gFetching = 0; return; }
+        NSDictionary *j = [NSJSONSerialization JSONObjectWithData:d options:0 error:NULL];
+        NSDictionary *ly = [j isKindOfClass:[NSDictionary class]] ? j[@"lyric"] : nil;
+        if (![ly isKindOfClass:[NSDictionary class]]) { gFetchNote = @"汽水 无逐句歌词"; LRC(@"qishui lyric 为空"); gFetching = 0; return; }
+        NSString *content = [ly[@"content"] isKindOfClass:[NSString class]] ? ly[@"content"] : nil;
+        NSDictionary *tr = [ly[@"translations"] isKindOfClass:[NSDictionary class]] ? ly[@"translations"] : nil;
+        NSString *cn = [tr[@"cn"] isKindOfClass:[NSString class]] ? tr[@"cn"] : nil;
+        // 备选翻译通道：lang_translations.CHINESE.content（部分歌只挂在这条上）
+        if (!cn.length) {
+            NSDictionary *lt = [ly[@"lang_translations"] isKindOfClass:[NSDictionary class]] ? ly[@"lang_translations"] : nil;
+            NSDictionary *zh = [lt[@"CHINESE"] isKindOfClass:[NSDictionary class]] ? lt[@"CHINESE"] : nil;
+            cn = [zh[@"content"] isKindOfClass:[NSString class]] ? zh[@"content"] : nil;
+        }
+        NSDictionary *auxTr = LRCParseAuxBody(cn);
+        NSString *main = LRCQSConvertKRC(content);
+        LRCQSCommit(main, auxTr, title, artist);
+    });
+}
+
+static void LRCFetchQishui(NSString *title, NSString *artist, double duration, int attempt)
+{
+    @try {
+        NSString *keyword = [NSString stringWithFormat:@"%@ %@", LRCBareTitle(title), artist ?: @""];
+        NSMutableDictionary *q = [NSMutableDictionary dictionaryWithDictionary:@{
+            @"aid": @"386088", @"app_name": @"luna_pc", @"region": @"cn", @"geo_region": @"cn",
+            @"os_region": @"cn", @"sim_region": @"", @"version_name": @"3.3.0", @"version_code": @"30030000",
+            @"channel": @"official", @"build_mode": @"master", @"network_carrier": @"", @"ac": @"wifi",
+            @"tz_name": @"Asia/Shanghai", @"resolution": @"", @"device_platform": @"windows",
+            @"device_type": @"Windows", @"os_version": @"Windows 11",
+            @"q": keyword, @"cursor": @"0", @"count": @"20" }];
+        long long ts = (long long)([[NSDate date] timeIntervalSince1970] * 1000);
+        q[@"device_id"] = [NSString stringWithFormat:@"%lld", ts];
+        q[@"iid"] = [NSString stringWithFormat:@"%lld", ts + 1];
+        q[@"cdid"] = @"";
+        q[@"fp"] = [NSString stringWithFormat:@"%lld", ts];
+        NSString *url = [LRCQS_PC stringByAppendingFormat:@"/luna/pc/search/track?%@", LRCQSQuery(q)];
+        NSDictionary *headers = @{ @"User-Agent": LRCQS_UA, @"x-luna-background-type": @"foreground",
+                                   @"x-luna-is-background-req": @"0", @"x-luna-is-local-user": @"1" };
+        LRC(@"fetch#%d qishui search \"%@ - %@\"", attempt, title, artist);
+        LRCQSSign(url, @"GET", @"", headers, ^(NSDictionary *signedHeaders) {
+            NSMutableString *finalUrl = [NSMutableString stringWithString:url];
+            NSMutableDictionary *hdrs = [NSMutableDictionary dictionaryWithDictionary:headers];
+            for (NSString *k in signedHeaders) {
+                NSString *lk = k.lowercaseString;
+                if ([lk isEqualToString:@"ms_token"] || [lk isEqualToString:@"a_bogus"]) continue;
+                hdrs[k] = signedHeaders[k];
+            }
+            for (NSString *k in @[@"ms_token", @"a_bogus"]) {
+                NSString *v = signedHeaders[k];
+                if (v.length) [finalUrl appendFormat:@"&%@=%@", LRCURLEncode(k), LRCURLEncode(v)];
+            }
+            NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:finalUrl]];
+            req.timeoutInterval = 12;
+            for (NSString *k in hdrs) [req setValue:hdrs[k] forHTTPHeaderField:k];
+            LRCQSExec(req, ^(NSData *d, NSInteger code, NSString *err) {
+                if (!d.length) { gFetchNote = @"汽水 搜索接口受限"; LRC(@"qishui 搜索失败 code=%ld", (long)code); gFetching = 0; return; }
+                NSDictionary *j = [NSJSONSerialization JSONObjectWithData:d options:0 error:NULL];
+                NSArray *groups = [j isKindOfClass:[NSDictionary class]] ? j[@"result_groups"] : nil;
+                if (![groups isKindOfClass:[NSArray class]] || groups.count == 0) {
+                    gFetchNote = @"汽水 未收录当前歌曲"; LRC(@"qishui 搜索为空"); gFetching = 0; return;
+                }
+                // 候选打分：歌名命中 + 歌手命中 + 时长接近（统一走 LRCSongMatch）
+                NSDictionary *best = nil; double bestScore = -1;
+                for (NSDictionary *g in groups) {
+                    if (![g isKindOfClass:[NSDictionary class]]) continue;
+                    for (NSDictionary *res in [g[@"data"] isKindOfClass:[NSArray class]] ? g[@"data"] : @[]) {
+                        if (![res isKindOfClass:[NSDictionary class]]) continue;
+                        NSDictionary *tr = LRCQSTrack(res);
+                        NSString *nm = [tr[@"name"] isKindOfClass:[NSString class]] ? tr[@"name"] : @"";
+                        double dur = [tr[@"duration"] doubleValue] / 1000.0;
+                        NSArray *arts = [tr[@"artists"] isKindOfClass:[NSArray class]] ? tr[@"artists"] : @[];
+                        NSString *ar = @"";
+                        for (NSDictionary *a in arts) {
+                            if ([a[@"name"] isKindOfClass:[NSString class]]) { ar = [ar stringByAppendingFormat:@"%@%@", ar.length ? @" " : @"", a[@"name"]]; }
+                        }
+                        BOOL nameExact = NO, nameHit = NO, artistHit = NO, reject = NO;
+                        double sc = LRCSongMatch(title, artist, nm, ar, dur, duration,
+                                                 &nameExact, &nameHit, &artistHit, &reject);
+                        if (reject) continue;
+                        if (sc > bestScore) { bestScore = sc; best = tr; }
+                    }
+                }
+                if (!best) { gFetchNote = @"汽水 版本不匹配"; LRC(@"qishui 匹配不足 score=%.0f", bestScore); gFetching = 0; return; }
+                NSString *tid = [best[@"id"] isKindOfClass:[NSString class]] ? best[@"id"] : [best[@"id"] description];
+                LRC(@"qishui pick id=%@ name=%@ score=%.0f", tid, best[@"name"], bestScore);
+                LRCQSFetchLyric(tid, title, artist, duration);
+            });
+        });
+    } @catch (NSException *e) { LRC(@"qishui exception: %@", e.reason); gFetching = 0; }
 }
 
 static void LRCFetchLyric(NSString *title, NSString *artist, int attempt);
@@ -2096,12 +3511,11 @@ static void LRCFetchSearch(NSString *title, NSString *artist, double duration, i
         }
         NSArray *songs = [json isKindOfClass:[NSDictionary class]] ? json[@"result"][@"songs"] : nil;
         if (![songs isKindOfClass:[NSArray class]] || songs.count == 0) {
-            LRC(@"fetch#%d 网易云搜索无结果，等 QQ/LRCLIB 兜底", attempt);
+            LRC(@"fetch#%d 网易云搜索无结果，等其他源兜底", attempt);
             return;
         }
         NSDictionary *best = nil, *bestLoose = nil;
         double bestScore = -1, bestLooseScore = -1;
-        NSString *ourArtist = artist.length ? LRCArtistCore(artist) : @"";
         int rejected = 0;
         NSMutableArray *dbg = [NSMutableArray array];
         for (NSDictionary *s in songs) {
@@ -2120,18 +3534,10 @@ static void LRCFetchSearch(NSString *title, NSString *artist, double duration, i
             if (dbg.count < 3) [dbg addObject:[NSString stringWithFormat:@"%@|%.0f|%@", nm, dur, ar]];
             // 时长差太多的版本直接排除：现场版/伴奏/串烧最常见就是靠时长露馅
             if (duration > 5 && fabs(dur - duration) > 14) { rejected++; continue; }
-            // 歌名必须命中：只靠歌手+时长凑分，会把《我怀念的》安到《平凡之路》头上
-            BOOL nameExact = ([[LRCToSimp(nm) stringByTrimmingCharactersInSet:
-                                [NSCharacterSet whitespaceAndNewlineCharacterSet]] isEqualToString:bare]);
-            BOOL nameHit = nameExact;
-            if (!nameHit && bare.length >= 2 &&
-                ([nm containsString:bare] || [bare containsString:nm])) nameHit = YES;
+            BOOL nameExact = NO, nameHit = NO, artistHit = NO, reject = NO;
+            double sc = LRCSongMatch(title, artist, nm, ar, dur, duration,
+                                     &nameExact, &nameHit, &artistHit, &reject);
             if (!nameHit) { rejected++; continue; }
-            BOOL artistHit = NO;
-            if (ourArtist.length) {
-                NSString *arCore = LRCArtistCore(ar);
-                artistHit = (arCore.length && ([arCore containsString:ourArtist] || [ourArtist containsString:arCore]));
-            }
             // 歌手写法对不上（简称/合唱/繁简差异）但歌名精确 + 时长贴近 → 记作宽松候选
             if (!artistHit && nameExact && duration > 5 && fabs(dur - duration) <= 5) {
                 if (bestLooseScore < 0) {
@@ -2139,18 +3545,7 @@ static void LRCFetchSearch(NSString *title, NSString *artist, double duration, i
                     LRC(@"fetch#%d 宽松候选 %@/%@ dur=%.0f", attempt, nm, ar, dur);
                 }
             }
-            if (ourArtist.length && !artistHit && !(nameExact && duration > 5 && fabs(dur - duration) <= 5)) {
-                rejected++; continue;   // 歌手完全对不上 → 扔掉
-            }
-            double sc = 0;
-            sc += nameExact ? 10 : 5;
-            if (artistHit) sc += 8;
-            if (duration > 1) {
-                double dd = fabs(dur - duration);
-                if (dd < 2) sc += 10;
-                else if (dd < 5) sc += 6;
-                else if (dd < 14) sc += 2;
-            }
+            if (reject) { rejected++; continue; }
             if (sc > bestScore) { bestScore = sc; best = s; }
         }
         if ((!best || bestScore < 17) && bestLoose) { best = bestLoose; bestScore = bestLooseScore; }
@@ -2178,6 +3573,14 @@ static void LRCFetchSearch(NSString *title, NSString *artist, double duration, i
             NSString *ytxt = [yrc isKindOfClass:[NSDictionary class]] ? yrc[@"lyric"] : nil;
             NSDictionary *lrc = [j2 isKindOfClass:[NSDictionary class]] ? j2[@"lrc"] : nil;
             NSString *txt = [lrc isKindOfClass:[NSDictionary class]] ? lrc[@"lyric"] : nil;
+            // 翻译：tlyric 普通 LRC 翻译 / ytlrc 逐字翻译
+            NSDictionary *tl = [j2 isKindOfClass:[NSDictionary class]] ? j2[@"tlyric"] : nil;
+            NSDictionary *yt = [j2 isKindOfClass:[NSDictionary class]] ? j2[@"ytlrc"] : nil;
+            NSString *tlTxt = [tl isKindOfClass:[NSDictionary class]] ? tl[@"lyric"] : nil;
+            NSString *ytTxt = [yt isKindOfClass:[NSDictionary class]] ? yt[@"lyric"] : nil;
+            NSMutableDictionary *auxTr = [NSMutableDictionary dictionary];
+            [auxTr addEntriesFromDictionary:LRCParseAuxBody(tlTxt)];
+            [auxTr addEntriesFromDictionary:LRCParseAuxBody(ytTxt)];
             BOOL hasYRC = ([ytxt isKindOfClass:[NSString class]] && ytxt.length >= 30);
             LRC(@"fetch#%d resp keys=%@ yrc=%lu lrc=%lu", attempt,
                 [[j2 allKeys] componentsJoinedByString:@","],
@@ -2192,32 +3595,94 @@ static void LRCFetchSearch(NSString *title, NSString *artist, double duration, i
                 return;
             }
             // App 自己的歌词（同源、版本必然对）已经在内存里，就别用我们外部检索的覆盖它
-            if (gTexts.count >= 2) {
+            if (LRCShouldKeepExisting(auxTr)) {
                 LRC(@"已有歌词(%lu 句)，忽略网易云结果", (unsigned long)gTexts.count);
+                LRCMergeAux(auxTr);
+                LRCSaveAuxCache(title, artist);
+                LRCForceRepushNow();
                 gFetching = 0;
                 return;
             }
+            if (gTexts.count >= 2) LRC(@"已有歌词但缺翻译，网易云带翻译，抢占");
             if (LRCStaleFor(title, artist)) { LRC(@"已换歌/非本曲，丢弃旧取词"); gFetching = 0; return; }
+            NSArray<NSArray *> *snap = LRCSnapshotLyrics();
             LRCSaveCache(title, artist, hasYRC ? ytxt : txt, @"netease");
             LRCResetLyrics();
             gParsingOwn = 1; gOwnTag = @"netease";
             if (hasYRC) LRCTryParseYRC(ytxt);
             if (gTexts.count < 2) LRCTryParseLRC(txt);
+            // v1.58：网易云 v1 接口的 lrc.lyric 可能是 {"t":..,"c":[{"tx":..}]} 内嵌 JSON 信封，
+            // 标准 LRC 正则抓不到，再走 YRC/JSON 收集器兜底，否则正文只剩寥寥数行、翻译时间轴对不齐。
+            if (gTexts.count < 2) LRCTryParseYRC(txt);
+            // v1.71：lrc 可能是无时间戳裸文本（JSON 信封剥掉后只剩纯歌词行），按行序号兜底
+            if (gTexts.count < 2) LRCTryParsePlain(txt);
             gParsingOwn = 0; gOwnTag = nil;
             gFetching = 0;
             if (gTexts.count >= 2) {
+                LRCMergeAux(auxTr);
+                LRCSaveAuxCache(title, artist);
                 LRC(@"歌词已就绪(%d 句，来源=%@)立即推送", (int)gTexts.count, gLyricSource);
-                LRCTick();
+                LRCForceRepushNow();
             } else if (hasYRC) {
                 LRC(@"yrc 解析失败，退回 lrc");
-                gParsingOwn = 1; gOwnTag = @"netease"; LRCResetLyrics(); LRCTryParseLRC(txt); gParsingOwn = 0; gOwnTag = nil;
-                if (gTexts.count >= 2) { LRC(@"歌词已就绪(%d 句)", (int)gTexts.count); LRCTick(); }
+                gParsingOwn = 1; gOwnTag = @"netease"; LRCResetLyrics(); LRCTryParseLRC(txt); if (gTexts.count < 2) LRCTryParseYRC(txt); gParsingOwn = 0; gOwnTag = nil;
+                if (gTexts.count >= 2) {
+                    LRCMergeAux(auxTr);
+                    LRCSaveAuxCache(title, artist);
+                    LRC(@"歌词已就绪(%d 句)", (int)gTexts.count); LRCForceRepushNow();
+                } else {
+                    LRCRestoreSnapshot(snap);   // 新源解析失败，回滚保留原有歌词
+                    LRC(@"网易云 yrc/lrc 均解析失败，保留原有歌词");
+                }
             } else {
+                LRCRestoreSnapshot(snap);       // 新源解析失败，回滚保留原有歌词
                 LRC(@"fetch#%d 解析失败 len=%lu，改走 QQ 音乐", attempt, (unsigned long)txt.length);
                 LRCFetchQQ(title, artist, duration, attempt);
             }
         });
     });
+}
+
+/// 自动优选：多路并行发起，谁先给合格结果用谁，单源被风控也不会卡死；
+/// skip 为需要跳过的来源（显式源回退时排除已试过的选中源，避免重复打请求）。
+static void LRCFetchAuto(NSString *title, NSString *artist, double duration, int attempt,
+                         NSArray<NSString *> *skip)
+{
+    BOOL skipN = [skip containsObject:@"netease"];
+    BOOL skipQ = [skip containsObject:@"qq"];
+    BOOL skipK = [skip containsObject:@"kugou"];
+    BOOL skipS = [skip containsObject:@"qishui"];
+    BOOL skipB = [skip containsObject:@"bodian"];
+    BOOL skipL = [skip containsObject:@"lrclib"];
+    BOOL skipA = [skip containsObject:@"amll"];
+    if (!skipN) {
+        if (LRCNetEaseCooling()) LRC(@"网易云冷却中，本次只走 QQ/酷狗/汽水/波点/LRCLIB/AMLL");
+        else LRCFetchSearch(title, artist, duration, attempt);
+    }
+    if (!skipQ) LRCFetchQQ(title, artist, duration, attempt);
+    if (!skipK) LRCFetchKugou(title, artist, duration, attempt);
+    if (!skipS) LRCFetchQishui(title, artist, duration, attempt);
+    if (!skipB) LRCFetchBodian(title, artist, duration, attempt);
+    if (!skipL) LRCFetchLRCLIB(title, artist, duration, attempt);
+    if (!skipA) LRCFetchAMLL(title, artist, duration, attempt);
+}
+
+/// 显式选定来源：只跑选中的那一个源（网易冷却时临时借 QQ）。
+static void LRCFetchChosen(NSString *src, NSString *title, NSString *artist, double duration, int attempt)
+{
+    if ([src isEqualToString:@"qq"]) { LRCFetchQQ(title, artist, duration, attempt); return; }
+    if ([src isEqualToString:@"kugou"]) { LRCFetchKugou(title, artist, duration, attempt); return; }
+    if ([src isEqualToString:@"qishui"]) { LRCFetchQishui(title, artist, duration, attempt); return; }
+    if ([src isEqualToString:@"bodian"]) { LRCFetchBodian(title, artist, duration, attempt); return; }
+    if ([src isEqualToString:@"lrclib"]) { LRCFetchLRCLIB(title, artist, duration, attempt); return; }
+    if ([src isEqualToString:@"amll"]) { LRCFetchAMLL(title, artist, duration, attempt); return; }
+    if ([src isEqualToString:@"netease"]) {
+        if (LRCNetEaseCooling()) {   // 被风控时临时借 QQ，避免干等冷却
+            LRC(@"网易云冷却中，本次临时走 QQ");
+            LRCFetchQQ(title, artist, duration, attempt);
+        } else LRCFetchSearch(title, artist, duration, attempt);
+        return;
+    }
 }
 
 static void LRCFetchLyric(NSString *title, NSString *artist, int attempt)
@@ -2226,21 +3691,27 @@ static void LRCFetchLyric(NSString *title, NSString *artist, int attempt)
         gFetchGen = gTrackGen;   // 本次请求归属当前这首歌
         NSString *src = LRCSettings()[@"Source"];
         src = [src isKindOfClass:[NSString class]] ? [src lowercaseString] : @"auto";
-        if ([src isEqualToString:@"qq"]) { LRCFetchQQ(title, artist, gDuration, attempt); return; }
-        if ([src isEqualToString:@"lrclib"]) { LRCFetchLRCLIB(title, artist, gDuration, attempt); return; }
-        if ([src isEqualToString:@"amll"]) { LRCFetchAMLL(title, artist, gDuration, attempt); return; }
-        if ([src isEqualToString:@"netease"]) {
-            if (LRCNetEaseCooling()) {   // 被风控时临时借 QQ，避免干等冷却
-                LRC(@"网易云冷却中，本次临时走 QQ");
-                LRCFetchQQ(title, artist, gDuration, attempt);
-            } else LRCFetchSearch(title, artist, gDuration, attempt);
+        gPrefSource = [src isEqualToString:@"auto"] ? nil : src;   // 显式来源记录给优先级闸门
+        if ([src isEqualToString:@"auto"]) {
+            LRCFetchAuto(title, artist, gDuration, attempt, nil);
             return;
         }
-        // 自动：网易云与 QQ 并行发起，谁先给合格结果用谁，单源被风控也不会卡死
-        if (LRCNetEaseCooling()) LRC(@"网易云冷却中，本次只走 QQ+AMLL");
-        else LRCFetchSearch(title, artist, gDuration, attempt);
-        LRCFetchQQ(title, artist, gDuration, attempt);
-        LRCFetchAMLL(title, artist, gDuration, attempt);
+        // 显式选源：本轮先只跑选中源。
+        // 换歌场景：选中源没出词，下次进入再回退其余来源自动优选；
+        // 播放中手动切源：本轮代次内不回退，只重试选中源，没取到也保持空词，等下首歌再按选中源优先。
+        // 与「原文/翻译」切换互不影响——显式源命中后，翻译辅助词按闸门规则不抢占选中源。
+        if (gExplicitFallbackGen == gTrackGen) {
+            if (gManualSwitchGen == gTrackGen) {
+                LRC(@"显式来源 %@ 重试（手动切源不回退其他源）", src);
+                LRCFetchChosen(src, title, artist, gDuration, attempt);
+            } else {
+                LRC(@"显式来源 %@ 未出词，回退优选其他源", src);
+                LRCFetchAuto(title, artist, gDuration, attempt, @[src]);
+            }
+            return;
+        }
+        gExplicitFallbackGen = gTrackGen;
+        LRCFetchChosen(src, title, artist, gDuration, attempt);
     }
     @catch (NSException *e) { LRC(@"fetch exception: %@", e.reason); gFetching = 0; }
 }
@@ -2339,6 +3810,64 @@ static NSString *LRCLineAt(NSInteger idx)
     return tx[idx];
 }
 
+/// 歌词显示语言：original 原文 / trans 中文翻译
+static NSString *LRCTextMode(void)
+{
+    id v = LRCSettings()[@"TextMode"];
+    return [v isKindOfClass:[NSString class]] ? [v lowercaseString] : @"original";
+}
+
+/// 按当前语言模式取当前句；缺译直接回退原文；原生模式始终原文
+static NSString *LRCDisplayLineAt(NSInteger idx)
+{
+    NSArray<NSString *> *tx, *tr;
+    @synchronized ([NSNull null]) { tx = [gTexts copy]; tr = [gTrans copy]; }
+    if (idx < 0 || idx >= (NSInteger)tx.count) return nil;
+    NSString *orig = tx[idx];
+    if (LRCNativeMode()) return orig;
+    if ([LRCTextMode() isEqualToString:@"trans"]) {
+        NSString *pick = (idx < (NSInteger)tr.count) ? tr[idx] : @"";
+        if (pick.length) return pick;
+    }
+    return orig;
+}
+
+/// 当前模式所需辅助词：trans=翻译 / nil=原文（或原生模式）
+static NSString *LRCNeededAuxKind(void)
+{
+    if (LRCNativeMode()) return nil;
+    return [LRCTextMode() isEqualToString:@"trans"] ? @"trans" : nil;
+}
+
+/// 现有内存歌词中，翻译已填充的句数
+static NSInteger LRCWinnerAuxCount(void)
+{
+    if (!LRCNeededAuxKind()) return 0;
+    NSArray<NSString *> *a;
+    @synchronized ([NSNull null]) { a = [gTrans copy]; }
+    NSInteger n = 0;
+    for (NSString *x in a) if (x.length) n++;
+    return n;
+}
+
+/// 是否显式选定了具体歌词来源（非 auto）。显式选择优先级最高：
+/// 不让「外语歌词显示」所需辅助词把选定的来源换成别的源；辅助词偏好只在自动优选时参与选源。
+static BOOL LRCIsExplicitSource(void)
+{
+    return gPrefSource.length && ![gPrefSource isEqualToString:@"auto"];
+}
+
+/// 现有内存词是否应当保留：
+/// - 已有合格插件词（winner 为插件自取）后锁定正文与来源，后到的其他源只回填缺失翻译，
+///   不再替换正文、不换来源名（播放中不跳源；切歌后才按选源重新优选）；
+/// - 现有词是被动拦截的宿主词时，允许插件自取结果替换上来。
+static BOOL LRCShouldKeepExisting(NSDictionary *auxTr)
+{
+    (void)auxTr;
+    if (gTexts.count < 2) return NO;
+    return gWinnerOwn ? YES : NO;
+}
+
 #pragma mark - 设置（文件式，改完即时生效）
 
 static NSString *LRCSettingsFilePath(void) { return LRCSettingsStorePath(); }
@@ -2398,7 +3927,7 @@ static NSString *LRCSubtitleText(NSInteger active)
     NSString *mode = LRCSubtitleMode();
     if ([mode isEqualToString:@"artist"]) return gRealArtist ?: @"";
     if ([mode isEqualToString:@"next"]) {
-        NSString *n = LRCLineAt(active + 1);
+        NSString *n = LRCDisplayLineAt(active + 1);
         if (n.length) return n;
         return gRealTitle ?: @"";
     }
@@ -2439,6 +3968,18 @@ static void LRCSetNowPlaying(id self, SEL _cmd, NSDictionary *info)
             if (![artist isKindOfClass:[NSString class]]) artist = @"";
             // 副标题可能是上一轮我们自己写的「歌名 · 歌手」，不能拿它当歌手
             if (gLastSubtitle.length && [artist isEqualToString:gLastSubtitle]) artist = gRealArtist ?: @"";
+
+            // v1.71：名单行（作曲 : ARUKON）或已在当前歌词里的句子被误写成标题时，
+            // 不当作曲目标题，不据此切歌、不生成新候选。
+            BOOL titleIsCredit = LRCIsCreditLine(inTitle);
+            BOOL titleIsLyric = NO;
+            if (!titleIsCredit) {
+                NSArray<NSString *> *tx;
+                @synchronized ([NSNull null]) { tx = [gTexts copy]; }
+                for (NSString *x in tx)
+                    if (x.length && [x isEqualToString:inTitle]) { titleIsLyric = YES; break; }
+            }
+            if (titleIsCredit || titleIsLyric) inTitle = gRealTitle ?: @"";
 
             gRealArtist = LRCNormalizeArtist(artist, inTitle, gRealArtist);
             // 若这条标题就是我们自己回写的歌词行，保持已确认的真歌名，不据此判换歌
@@ -2488,7 +4029,7 @@ static void LRCSetNowPlaying(id self, SEL _cmd, NSDictionary *info)
 
             // 换歌候选还没确认：这一帧只保持真歌名，不把上一首的句子顶到新曲目上
             NSInteger active = LRCTrackCandidatePending() ? -3 : LRCActiveIndex();
-            NSString *cur = (active >= 0) ? LRCLineAt(active) : nil;
+            NSString *cur = (active >= 0) ? LRCDisplayLineAt(active) : nil;
             if (cur.length) {
                 NSMutableDictionary *m = [info mutableCopy];
                 m[MPMediaItemPropertyTitle] = cur;
@@ -2560,6 +4101,16 @@ static void LRCTick(void)
     } @catch (NSException *e) {}
 }
 
+/// 提交新词 / 合并翻译后，强制把当前句按最新数据重推一次：
+/// 清掉「当前句已推过」的标记，绕过 LRCTick 的同句守卫，让后到的翻译立刻上屏，
+/// 不必手动切换来源才出现翻译。
+static void LRCForceRepushNow(void)
+{
+    gLastActive = -2;
+    gLastShown = nil;
+    LRCTick();
+}
+
 /// 自动体检：卡住/被覆盖/长时间没词，全都自己修，用户不用管
 static void LRCWatchdog(void)
 {
@@ -2609,7 +4160,9 @@ static void LRCWatchdog(void)
         // 2) 有词但显示被系统/App 改回去了
         if (tx.count >= 2 && gLastActive >= 0 && gLastActive < (NSInteger)tx.count &&
             gLastShown.length && now - lastFix > 5.0) {
-            NSString *want = tx[gLastActive];
+            // v1.58：按当前语言模式取应显示的那一行（翻译），不再拿原文去比对，
+            // 否则翻译模式下会误判「被覆盖」并反复重推。
+            NSString *want = LRCDisplayLineAt(gLastActive);
             if (want.length && ![gLastShown isEqualToString:want]) {
                 LRC(@"watchdog 被覆盖：显示=%@ 期望=%@，重推", gLastShown, want);
                 lastFix = now;
@@ -2654,6 +4207,7 @@ static NSMutableDictionary *LRCUISnapshot(void)
     if (!m[@"LyricMode"]) m[@"LyricMode"] = @"plugin";
     if (!m[@"Source"]) m[@"Source"] = @"auto";
     if (!m[@"IntroMode"]) m[@"IntroMode"] = @"credit";
+    if (!m[@"TextMode"]) m[@"TextMode"] = @"original";
     if (!m[@"Offset"]) m[@"Offset"] = @0;
     if (!m[@"Enabled"]) m[@"Enabled"] = @YES;
     return m;
@@ -2673,7 +4227,6 @@ static void LRCUISave(NSString *key, id value)
     } @catch (NSException *e) { LRC(@"ui 保存失败 %@", e.reason); }
 }
 
-
 /// 面板里点「重新获取」：清掉这首歌现存歌词与所有上限，立刻重打一轮
 static void LRCUIRenewLyrics(void)
 {
@@ -2688,6 +4241,22 @@ static void LRCUIRenewLyrics(void)
         LRC(@"手动重新取词 %@", key);
         LRCTick();
     } @catch (NSException *e) { LRC(@"重新取词失败 %@", e.reason); }
+}
+
+/// 切到「翻译」后的后台重取：保留内存已有原文作为兜底，**不清空已有歌词**。
+/// 只重置取词重试状态后重新检索，让带翻译的源按抢占规则替换上来；
+/// 若新源都不合格，已有歌词原样保留，避免「先前有词、换个模式就变空」。
+static void LRCUIRefetchAuxOnly(void)
+{
+    @try {
+        gFetchCount = 0;
+        gFetchAt = 0;
+        gFetchKey = nil;
+        gFetching = 1;
+        gNativeFallback = 0;
+        LRC(@"切换外语模式，后台检索带辅助词的歌词源（保留现有歌词兜底）");
+        LRCFetchLyric(gRealTitle, gRealArtist, 1);
+    } @catch (NSException *e) { gFetching = 0; LRC(@"后台重取失败 %@", e.reason); }
 }
 
 /// 设置改动后立刻生效：不依赖 Coda 下一次刷新，也不用等下一句
@@ -2772,43 +4341,35 @@ static void LRCApplyNow(void)
         LRCTick();
         NSInteger active = LRCActiveIndex();
         LRC(@"设置已即时应用 子标题=%@ 前奏=%@ 偏移=%.1f 当前句=%@",
-            LRCSubtitleMode(), LRCIntroMode(), LRCOffset(), LRCLineAt(active) ?: @"-");
+            LRCSubtitleMode(), LRCIntroMode(), LRCOffset(), LRCDisplayLineAt(active) ?: @"-");
     } @catch (NSException *e) { LRC(@"即时应用失败 %@", e.reason); }
 }
 
 static NSString *LRCOriginBase(NSString *s)
 {
     if ([s containsString:@"netease"]) return @"网易云";
+    if ([s containsString:@"qishui"]) return @"汽水音乐";
+    if ([s containsString:@"kugou"]) return @"酷狗音乐";
+    if ([s containsString:@"bodian"]) return @"波点音乐";
     if ([s containsString:@"qq"]) return @"QQ音乐";
     if ([s containsString:@"lrclib"]) return @"LRCLIB";
     if ([s containsString:@"amll"]) return @"AMLL";
-    if ([s containsString:@"app"] || [s containsString:@"hijack"]) return @"App 内歌词";
+    if ([s containsString:@"app"] || [s containsString:@"hijack"] ||
+        [s containsString:@"js-plugin"]) return @"App 内歌词";
     return nil;
-}
-
-/// 仅带格式标签（无来源）：被动拦截到的宿主正文，不把 lrc/ttml/json 暴露成来源名
-static BOOL LRCIsFormatOnly(NSString *s)
-{
-    static NSArray *fmts = nil;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{ fmts = @[@"lrc", @"ttml", @"json", @"yrc", @"ytxt", @"plain"]; });
-    for (NSString *f in fmts) {
-        if ([s isEqualToString:f] || [s hasSuffix:[NSString stringWithFormat:@"/%@", f]]) return YES;
-    }
-    return NO;
 }
 
 static NSString *LRCSourceName(NSString *s)
 {
     if (!s.length) return @"未取到";
+    if ([s isEqualToString:@"none"]) return @"应用内歌词";
     BOOL isCache = [s containsString:@"cache"];
     NSString *base = LRCOriginBase(s);
-    if (isCache) {
-        if (!base) base = @"本地";
-        return [base stringByAppendingString:@"缓存"];
+    if (base) {
+        return isCache ? [base stringByAppendingString:@"缓存"] : base;
     }
-    if (base) return base;
-    return LRCIsFormatOnly(s) ? @"应用内歌词" : s;
+    // 无可识别来源：裸格式标签（lrc/ttml/json/plain…）或占位符，统一归为应用内歌词
+    return @"应用内歌词";
 }
 
 /// 「正在显示」这一行的实时内容
@@ -2816,7 +4377,7 @@ static void LRCStatusText(NSString **titleOut, NSString **detailOut)
 {
     NSInteger n = (NSInteger)gTexts.count;
     NSInteger idx = LRCActiveIndex();
-    NSString *line = LRCLineAt(idx);
+    NSString *line = LRCDisplayLineAt(idx);
     if (!gRealTitle.length) {
         if (titleOut) *titleOut = @"等待播放";
         if (detailOut) *detailOut = @"播放歌曲后自动开始显示";
@@ -2856,8 +4417,26 @@ static void LRCStatusText(NSString **titleOut, NSString **detailOut)
     } else {
         srcName = @"Coda原生";
     }
-    if (detailOut) *detailOut = [NSString stringWithFormat:@"第 %lu/%ld 句 · %@%@",
-                                 (unsigned long)cur, (long)n, srcName,
+    // 来源诊断：解析出的来源标签发生变化时落一条日志，便于核对状态行是否被降级成「应用内歌词」
+    static NSString *gLastSourceDiag = nil;
+    NSString *diag = [NSString stringWithFormat:@"mode=%d fb=%d src=%@",
+                      (int)LRCNativeMode(), (int)gNativeFallback, gLyricSource ?: @""];
+    if (diag.length && ![diag isEqualToString:gLastSourceDiag]) {
+        gLastSourceDiag = diag;
+        LRC(@"来源诊断 %@ resolved=%@", diag, srcName);
+    }
+    // 翻译可用状态（仅插件源；原文模式不标注，原生模式不显示辅助词）
+    NSString *auxInfo = @"";
+    if (!LRCNativeMode()) {
+        NSArray<NSString *> *tr;
+        @synchronized ([NSNull null]) { tr = [gTrans copy]; }
+        NSUInteger trN = 0;
+        for (NSString *x in tr) if (x.length) trN++;
+        if ([LRCTextMode() isEqualToString:@"trans"]) auxInfo = trN > 0 ? @" · 翻译" : @" · 无翻译";
+        // original：不显示辅词标注
+    }
+    if (detailOut) *detailOut = [NSString stringWithFormat:@"第 %lu/%ld 句 · %@%@%@",
+                                 (unsigned long)cur, (long)n, srcName, auxInfo,
                                  gRate > 0.05 ? @"" : @" · 已暂停"];
 }
 
@@ -2881,13 +4460,15 @@ static NSArray *LRCSegTitles(NSString *key)
 {
     if ([key isEqualToString:@"SubtitleMode"]) return @[@"歌名歌手", @"歌名", @"歌手"];
     if ([key isEqualToString:@"IntroMode"])    return @[@"词曲名单", @"歌名", @"首句"];
-    return @[@"自动", @"网易云", @"QQ", @"LRCLIB", @"AMLL"];
+    if ([key isEqualToString:@"TextMode"])     return @[@"原文", @"翻译"];
+    return @[@"自动", @"网易", @"QQ", @"酷狗", @"汽水", @"波点", @"LR", @"AM"];
 }
 static NSArray *LRCSegValues(NSString *key)
 {
     if ([key isEqualToString:@"SubtitleMode"]) return @[@"songartist", @"song", @"artist"];
     if ([key isEqualToString:@"IntroMode"])    return @[@"credit", @"song", @"first"];
-    return @[@"auto", @"netease", @"qq", @"lrclib", @"amll"];
+    if ([key isEqualToString:@"TextMode"])     return @[@"original", @"trans"];
+    return @[@"auto", @"netease", @"qq", @"kugou", @"qishui", @"bodian", @"lrclib", @"amll"];
 }
 
 /// 读取最近 400 行日志，并在顶部加一行环境信息
@@ -3092,7 +4673,7 @@ static __weak LRCPluginSettingsVC *gSettingsVC = nil;
     NSInteger s = [self lrcLogicalSection:sec];
     if (s == 0) return 2;   // 开关 + 正在显示
     if (s == 1) return 1;   // 来源模式分段
-    if (s == 2) return 3;   // 插件：来源/重新取词/清缓存
+    if (s == 2) return 4;   // 来源分段 / 外语显示 / 重新取词 / 清缓存
     if (s == 3) return 3;   // 歌手位置 / 前奏 / 偏移
     if (s == 5) return 2;   // 关于 + 检查更新
     return 1;               // 复制日志
@@ -3153,7 +4734,10 @@ static __weak LRCPluginSettingsVC *gSettingsVC = nil;
 {
     UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     c.selectionStyle = UITableViewCellSelectionStyleNone;
-    c.textLabel.text = [key isEqualToString:@"SubtitleMode"] ? @"歌手栏位显示" : @"前奏期间显示";
+    if ([key isEqualToString:@"SubtitleMode"]) c.textLabel.text = @"歌手栏位显示";
+    else if ([key isEqualToString:@"IntroMode"]) c.textLabel.text = @"前奏期间显示";
+    else if ([key isEqualToString:@"TextMode"]) c.textLabel.text = @"外语歌词显示";
+    else c.textLabel.text = @"";
     c.textLabel.font = [UIFont systemFontOfSize:17];
 
     NSArray *titles = LRCSegTitles(key), *vals = LRCSegValues(key);
@@ -3182,6 +4766,7 @@ static __weak LRCPluginSettingsVC *gSettingsVC = nil;
     return c;
 }
 
+/// 歌词来源分段控件（按 auto / 网易 / QQ / 酷狗 / 汽水 / 波点 既定顺序排列，标题两字、等宽均分）
 - (UITableViewCell *)sourceCell:(UITableView *)tv
 {
     UITableViewCell *c = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
@@ -3193,11 +4778,17 @@ static __weak LRCPluginSettingsVC *gSettingsVC = nil;
 
     NSArray *titles = LRCSegTitles(@"Source"), *vals = LRCSegValues(@"Source");
     UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:titles];
+    // 标题统一两字、各段等宽均分，避免按内容自适应导致段宽参差
+    seg.apportionsSegmentWidthsByContent = NO;
     NSString *cur = LRCUISnapshot()[@"Source"];
     NSInteger idx = cur ? [vals indexOfObject:cur] : 0;
     seg.selectedSegmentIndex = (idx == NSNotFound) ? 0 : idx;
     seg.selectedSegmentTintColor = LRCCodaRed();
-    [seg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor whiteColor]}
+    [seg setTitleTextAttributes:@{NSFontAttributeName: [UIFont systemFontOfSize:13],
+                                  NSForegroundColorAttributeName: [UIColor darkTextColor]}
+                       forState:UIControlStateNormal];
+    [seg setTitleTextAttributes:@{NSFontAttributeName: [UIFont systemFontOfSize:13],
+                                  NSForegroundColorAttributeName: [UIColor whiteColor]}
                        forState:UIControlStateSelected];
     [seg addTarget:self action:@selector(segChanged:) forControlEvents:UIControlEventValueChanged];
     objc_setAssociatedObject(seg, &kAssocSeg, @"Source", OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -3327,7 +4918,8 @@ static __weak LRCPluginSettingsVC *gSettingsVC = nil;
     if (sec == 1) return [self modeCell:tv];
     if (sec == 2) {
         if (ip.row == 0) return [self sourceCell:tv];
-        if (ip.row == 1) return [self linkCell:tv title:@"重新获取歌词" sub:@"立即重新联网检索并更新" red:NO];
+        if (ip.row == 1) return [self segCell:tv key:@"TextMode"];
+        if (ip.row == 2) return [self linkCell:tv title:@"重新获取歌词" sub:@"立即重新联网检索并更新" red:NO];
         return [self linkCell:tv title:@"清除歌词缓存" sub:@"下次播放重新联网取词" red:YES];
     }
     if (sec == 3) {
@@ -3372,7 +4964,7 @@ static __weak LRCPluginSettingsVC *gSettingsVC = nil;
             initWithString:@"by: 锅小洋   由AI 制作\n\n"
             attributes:body]];
         [attr appendAttributedString:[[NSAttributedString alloc]
-            initWithString:@"歌词来自 Coda 原生歌词或网易云音乐、QQ 音乐、LRCLIB、AMLL 等公开歌词库，仅本地显示，不存储、不转传音频；词曲版权归原作者及唱片公司所有。\n\n" attributes:body]];
+            initWithString:@"歌词来自 Coda 原生歌词或网易云音乐、QQ 音乐、酷狗音乐、汽水音乐、波点音乐等公开歌词库，仅本地显示，不存储、不转传音频；词曲版权归原作者及唱片公司所有。\n\n" attributes:body]];
         [attr appendAttributedString:[[NSAttributedString alloc]
             initWithString:@"仅供个人学习研究，不保证歌词准确、完整或持续可用，风险自担。源码公开仅供学习交流。\n\n" attributes:body]];
         [attr appendAttributedString:[[NSAttributedString alloc]
@@ -3481,10 +5073,10 @@ static __weak LRCPluginSettingsVC *gSettingsVC = nil;
         });
     };
 
-    LRCRequestH(api, nil, ^(NSData *d, NSInteger code, NSString *err) {
+    LRCRequestH(api, nil, LRCSafariUA, ^(NSData *d, NSInteger code, NSString *err) {
         // latest 未标记成 Release，或接口限流：回退 tags 列表取首个标签
         if (code == 404 || code == 403) {
-            LRCRequestH(tagsApi, nil, ^(NSData *d2, NSInteger code2, NSString *err2) {
+            LRCRequestH(tagsApi, nil, LRCSafariUA, ^(NSData *d2, NSInteger code2, NSString *err2) {
                 finish(LRCFirstTagName(d2), err2 ?: (code2 == 200 ? nil : @"网络异常"));
             });
             return;
@@ -3513,16 +5105,30 @@ static __weak LRCPluginSettingsVC *gSettingsVC = nil;
     NSArray *vals = LRCSegValues(key);
     if (!key.length || seg.selectedSegmentIndex < 0 ||
         seg.selectedSegmentIndex >= (NSInteger)vals.count) return;
-    LRCUISave(key, vals[seg.selectedSegmentIndex]);
+    NSString *val = vals[seg.selectedSegmentIndex];
+    LRCUISave(key, val);
     if ([key isEqualToString:@"Source"]) {
-        // 缓存不分来源，不清掉的话换完源还是读旧词
+        // 缓存不分来源：不清掉的话换完源还是读旧词；清完立刻按新来源重新检索
         LRCRemoveCacheFile(gRealTitle, gRealArtist);
-        LRC(@"歌词来源切换为 %@，清缓存并重新检索", vals[seg.selectedSegmentIndex]);
+        // 播放中手动切源：本次代次内不回退其他源，选中源没取到也保持空词；
+        // 下一首换歌时再按选中源优先、取不到再回退优选。
+        gManualSwitchGen = gTrackGen;
+        LRC(@"歌词来源切换为 %@，清缓存并重新检索", val);
         LRCUIRenewLyrics();
         [self refreshLive];
         return;
     }
     LRCApplyNow();
+    if ([key isEqualToString:@"TextMode"]) {
+        // 切到「翻译」后：自动优选模式下，若当前 winner 完全没有翻译，
+        // 说明先前是按原文取的词，后台重新检索，让带翻译的源抢占上来；
+        // 显式选定来源时尊重用户选择，不重抢。注意：只做后台重取，保留现有原文兜底，不清空内存歌词。
+        if (LRCNeededAuxKind() && !LRCIsExplicitSource() && LRCWinnerAuxCount() == 0) {
+            LRCRemoveCacheFile(gRealTitle, gRealArtist);
+            LRCUIRefetchAuxOnly();
+            [self refreshLive];
+        }
+    }
 }
 
 - (void)modeChanged:(UISegmentedControl *)seg
@@ -3569,12 +5175,12 @@ static __weak LRCPluginSettingsVC *gSettingsVC = nil;
     [tv deselectRowAtIndexPath:ip animated:YES];
     NSInteger sec = [self lrcLogicalSection:ip.section];
     if (sec == 2) {
-        if (ip.row == 1) {       // 重新获取歌词
+        if (ip.row == 2) {       // 重新获取歌词
             LRCUIRenewLyrics();
             [self refreshLive];
             return;
         }
-        if (ip.row == 2) {       // 清除歌词缓存
+        if (ip.row == 3) {       // 清除歌词缓存
             NSString *p = LRCCachePath(LRCBareTitle(gRealTitle ?: @""), gRealArtist ?: @"");
             LRCRemoveCacheFile(gRealTitle, gRealArtist);
             LRC(@"已清除缓存 %@", p ?: @"-");
@@ -4082,7 +5688,7 @@ static void LRCWriteDefaultSettings(void)
         if (![[NSFileManager defaultManager] fileExistsAtPath:LRCSettingsFilePath()]) {
             // SubtitleMode: songartist(歌名歌手) / song(歌名) / artist(歌手)
             // LyricMode: native(Coda原生) / plugin(插件源，默认)
-            // Source: auto / netease / qq / lrclib / amll   Offset: 秒，歌词偏早填正数
+            // Source: auto / netease / qq / kugou / qishui / bodian   Offset: 秒，歌词偏早填正数
             NSDictionary *d = @{@"SubtitleMode": @"songartist", @"LyricMode": @"plugin",
                                  @"Offset": @0, @"Source": @"auto"};
             [d writeToFile:LRCSettingsFilePath() atomically:YES];
